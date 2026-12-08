@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -1065,6 +1066,44 @@ async def ws_stream(ws: WebSocket):
         return
 
 
+def decode_audio(path: str):
+    """Decode an arbitrary upload into (waveform[1, N] float32, sample_rate).
+
+    Order matters: torchaudio covers wav/flac/mp3, `soundfile` (shipped with the
+    inference env) catches whatever the torchaudio backend cannot, and ffmpeg is
+    the last resort for browser recordings (webm/opus) when it is on PATH. The
+    Studio frontend already normalises to 16-bit wav, so this only helps third
+    party clients that POST raw recordings.
+    """
+    try:
+        speech, sr = torchaudio.load(path)
+        return speech, sr, 'torchaudio'
+    except Exception:  # noqa: BLE001 - any backend failure falls through
+        pass
+    try:
+        import soundfile as sf
+        data, sr = sf.read(path, dtype='float32', always_2d=True)
+        return torch.from_numpy(np.ascontiguousarray(data.T)), sr, 'soundfile'
+    except Exception:  # noqa: BLE001
+        pass
+    ffmpeg = shutil.which('ffmpeg') or os.environ.get('COSYVOICE_FFMPEG') or ''
+    if ffmpeg:
+        out = path + '.decoded.wav'
+        try:
+            subprocess.run([ffmpeg, '-y', '-loglevel', 'error', '-i', path,
+                            '-ac', '1', '-ar', str(model.sample_rate), out],
+                           check=True, timeout=120)
+            speech, sr = torchaudio.load(out)
+            return speech, sr, 'ffmpeg'
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+    raise HTTPException(400, 'cannot decode audio file: wav/mp3/flac always work, '
+                             'webm/opus needs ffmpeg on PATH (or COSYVOICE_FFMPEG)')
+
+
 @app.post('/api/clone')
 async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name: str = Form(...),
                 tags: str = Form('')):
@@ -1077,7 +1116,10 @@ async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name:
     with open(tmp, 'wb') as f:
         shutil.copyfileobj(wav.file, f)
     try:
-        speech, sr = torchaudio.load(tmp)
+        speech, sr, decoder = decode_audio(tmp)
+    except HTTPException:
+        os.remove(tmp)
+        raise
     except Exception:
         os.remove(tmp)
         raise HTTPException(400, 'cannot decode audio file')
@@ -1085,8 +1127,13 @@ async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name:
         speech = speech.mean(dim=0, keepdim=True)
     if sr != model.sample_rate:
         speech = torchaudio.functional.resample(speech, sr, model.sample_rate)
-    if speech.shape[1] / model.sample_rate > 30:
+    seconds = speech.shape[1] / model.sample_rate
+    if seconds < 2:
+        os.remove(tmp)
+        raise HTTPException(400, 'audio too short: please provide 3-30 seconds of clean speech')
+    if seconds > 30:
         speech = speech[:, :int(30 * model.sample_rate)]
+    print('[clone] decoded {}s via {} (sr={})'.format(round(seconds, 2), decoder, sr), flush=True)
     torchaudio.save(os.path.join(vdir, 'prompt.wav'), speech, model.sample_rate)
     torchaudio.save(os.path.join(vdir, 'sample.wav'), speech, model.sample_rate)
     os.remove(tmp)
