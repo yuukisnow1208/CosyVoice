@@ -1,0 +1,1150 @@
+"""CosyVoice Studio backend server.
+
+FastAPI service wrapping the CosyVoice3 AutoModel (RL weights):
+  GET  /api/health              liveness + model/device info
+  GET  /api/voices              preset + user voice registry
+  GET  /api/voices/{id}/sample  audition wav for a voice
+  POST /api/tts                 non-streaming synthesis -> wav bytes
+  WS   /api/ws                  streaming synthesis -> pcm16 chunks + events
+  POST /api/clone               upload prompt wav + text -> new user voice
+  POST /api/voices/{id}         update user voice meta (rename / tags / favorite)
+
+Run:  python server/app.py  (from repo root, inside the project venv)
+"""
+import asyncio
+import json
+import os
+import shutil
+import sys
+import threading
+import time
+import uuid
+
+import numpy as np
+import torch
+import torchaudio
+import uvicorn
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, 'third_party', 'Matcha-TTS'))
+
+from cosyvoice.cli.cosyvoice import AutoModel  # noqa: E402
+
+def find_model_dir() -> str:
+    """Locate the CV3 model directory (models stay external to the app bundle)."""
+    cands = [
+        os.environ.get('COSYVOICE_MODEL_DIR'),
+        os.path.join(ROOT, 'pretrained_models', 'Fun-CosyVoice3-0.5B'),
+        'E:/CosyVoice3/CosyVoice/pretrained_models/Fun-CosyVoice3-0.5B',
+        os.path.join(os.environ.get('LOCALAPPDATA', ''), 'CosyVoiceStudio', 'models', 'Fun-CosyVoice3-0.5B'),
+    ]
+    for c in cands:
+        if c and os.path.isfile(os.path.join(c, 'cosyvoice3.yaml')):
+            return c
+    raise RuntimeError(
+        '未找到 CosyVoice3 模型目录（需包含 cosyvoice3.yaml）。'
+        '可选位置：安装目录 resources/backend/pretrained_models/Fun-CosyVoice3-0.5B、'
+        'E:/CosyVoice3/CosyVoice/pretrained_models/Fun-CosyVoice3-0.5B、'
+        '或 %%LOCALAPPDATA%%/CosyVoiceStudio/models/Fun-CosyVoice3-0.5B，'
+        '也可用环境变量 COSYVOICE_MODEL_DIR 指定。')
+
+
+MODEL_DIR = find_model_dir()
+VOICE_DIR = os.environ.get('COSYVOICE_VOICE_DIR', 'E:/CosyVoice3/studio/resources/voices')
+USER_DIR = os.environ.get('COSYVOICE_USER_DIR', 'E:/CosyVoice3/studio/data')
+PORT = int(os.environ.get('COSYVOICE_PORT', '51701'))
+
+SYS_PROMPT = 'You are a helpful assistant.'
+EOP = '<|endofprompt|>'
+MAX_TEXT_LEN = 500
+
+app = FastAPI(title='CosyVoice Studio Server')
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=['*'], allow_methods=['*'], allow_headers=['*'],
+)
+
+model: AutoModel = None
+infer_lock = asyncio.Lock()  # the model is single-tenant
+LAZY = os.environ.get('COSYVOICE_LAZY', '0') == '1'
+current_model_id = 'llm.rl.pt'
+
+# --- VRAM residency: always | idle (unload after N min idle) | on_use (unload after each use)
+keep_mode = 'always'
+IDLE_UNLOAD_SEC = 5 * 60
+last_used = time.time()
+resident = 'cuda'
+
+# --- service config (API exposure for other apps / LAN / public)
+service_cfg = {
+    'tts_enabled': True,
+    'listen': 'local',            # local | lan (requires backend restart)
+    'api_key': '',
+    'auth_enabled': False,
+    'default_voice_id': '',
+    'port': PORT,
+    'gen_defaults': {
+        'stream': True, 'speed': 1.0, 'top_k': 25, 'flow_steps': 10,
+        'max_ratio': 20, 'min_ratio': 2, 'sent_min_len': 18, 'text_frontend': True,
+    },
+}
+
+
+def load_service_cfg() -> None:
+    try:
+        with open(settings_path(), encoding='utf-8') as f:
+            s = json.load(f)
+        service_cfg['tts_enabled'] = bool(s.get('tts_enabled', True))
+        service_cfg['listen'] = s.get('listen', 'local')
+        service_cfg['api_key'] = s.get('api_key', '')
+        service_cfg['auth_enabled'] = bool(s.get('auth_enabled', False))
+        service_cfg['default_voice_id'] = s.get('default_voice_id', '')
+        try:
+            p = int(s.get('port', PORT))
+            if 1024 <= p <= 65535:
+                service_cfg['port'] = p
+        except (TypeError, ValueError):
+            pass
+        gd = s.get('gen_defaults')
+        if isinstance(gd, dict):
+            service_cfg['gen_defaults'].update(gd)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def save_service_cfg() -> None:
+    existing = {}
+    try:
+        with open(settings_path(), encoding='utf-8') as f:
+            existing = json.load(f)
+    except Exception:  # noqa: BLE001
+        existing = {}
+    existing.update({
+        'tts_enabled': service_cfg['tts_enabled'],
+        'listen': service_cfg['listen'], 'api_key': service_cfg['api_key'],
+        'auth_enabled': service_cfg['auth_enabled'],
+        'default_voice_id': service_cfg['default_voice_id'],
+        'port': service_cfg['port'],
+        'gen_defaults': service_cfg['gen_defaults'],
+    })
+    with open(settings_path(), 'w', encoding='utf-8') as f:
+        json.dump(existing, f, ensure_ascii=False, indent=2)
+
+
+# synthesis log (external + local requests), newest first, in-memory
+synth_log = []
+SYNTH_LOG_MAX = 200
+
+
+def log_synth_start(ip: str, voice_name: str, text: str) -> dict:
+    src = 'local' if ip in ('127.0.0.1', '::1') else 'external'
+    entry = {'id': uuid.uuid4().hex[:10], 'ts': time.time(), 'source': src, 'ip': ip,
+             'voice': voice_name, 'text': text[:160], 'duration': None, 'ok': None}
+    synth_log.insert(0, entry)
+    if len(synth_log) > SYNTH_LOG_MAX:
+        synth_log.pop()
+    return entry
+
+
+def lan_ip() -> str:
+    import socket as _sock
+    try:
+        s = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM)
+        s.connect(('8.8.8.8', 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:  # noqa: BLE001
+        try:
+            return _sock.gethostbyname(_sock.gethostname())
+        except Exception:  # noqa: BLE001
+            return '127.0.0.1'
+
+
+OPEN_PATHS = ('/api/health', '/api/service')
+
+
+@app.middleware('http')
+async def auth_middleware(request, call_next):
+    if service_cfg['auth_enabled'] and service_cfg['api_key']:
+        path = request.url.path
+        if path.startswith('/api') and not any(path.startswith(p) for p in OPEN_PATHS):
+            auth = request.headers.get('authorization', '')
+            token = request.query_params.get('token', '')
+            key = service_cfg['api_key']
+            if auth != 'Bearer {}'.format(key) and token != key:
+                return JSONResponse({'detail': 'unauthorized: missing or invalid API key'}, status_code=401)
+    return await call_next(request)
+
+
+from fastapi.responses import JSONResponse  # noqa: E402
+
+
+@app.get('/api/service')
+def get_service():
+    ip = lan_ip()
+    return {
+        'tts_enabled': service_cfg['tts_enabled'],
+        'listen': service_cfg['listen'],
+        'port': PORT,
+        'configured_port': service_cfg['port'],
+        'restart_required': None,
+        'urls': {
+            'local': 'http://127.0.0.1:{}'.format(PORT),
+            'lan': 'http://{}:{}'.format(ip, PORT) if service_cfg['listen'] == 'lan' else None,
+            'lan_ip': ip,
+        },
+        'auth_enabled': service_cfg['auth_enabled'],
+        'api_key_set': bool(service_cfg['api_key']),
+        'default_voice_id': service_cfg['default_voice_id'],
+        'gen_defaults': dict(service_cfg['gen_defaults']),
+    }
+
+
+@app.post('/api/service')
+async def set_service(body: dict):
+    restart = False
+    if 'tts_enabled' in body:
+        service_cfg['tts_enabled'] = bool(body['tts_enabled'])
+    if 'listen' in body:
+        if body['listen'] not in ('local', 'lan'):
+            raise HTTPException(400, 'listen must be local | lan')
+        if body['listen'] != service_cfg['listen']:
+            restart = True
+        service_cfg['listen'] = body['listen']
+    if 'api_key' in body:
+        service_cfg['api_key'] = str(body['api_key'] or '').strip()
+    if 'auth_enabled' in body:
+        service_cfg['auth_enabled'] = bool(body['auth_enabled'])
+    if 'default_voice_id' in body:
+        service_cfg['default_voice_id'] = str(body['default_voice_id'] or '')
+    if 'port' in body:
+        try:
+            p = int(body['port'])
+        except (TypeError, ValueError):
+            raise HTTPException(400, '端口必须是数字')
+        if not (1024 <= p <= 65535):
+            raise HTTPException(400, '端口须在 1024 - 65535 之间')
+        if p != service_cfg['port']:
+            service_cfg['port'] = p
+            save_service_cfg()
+            result = get_service()
+            result['restart_required'] = True
+            return result
+    if 'gen_defaults' in body:
+        gd = body['gen_defaults']
+        if not isinstance(gd, dict):
+            raise HTTPException(400, 'gen_defaults must be an object')
+        base = service_cfg['gen_defaults']
+        for k in ('stream', 'speed', 'top_k', 'flow_steps', 'max_ratio', 'min_ratio', 'sent_min_len', 'text_frontend'):
+            if k in gd:
+                base[k] = gd[k]
+    save_service_cfg()
+    result = get_service()
+    result['restart_required'] = restart
+    return result
+device_pref = 'auto'
+
+
+def device_backend_label() -> str:
+    if torch.cuda.is_available():
+        if getattr(torch.version, 'hip', None):
+            return 'ROCm'
+        return 'CUDA'
+    return 'CPU'
+
+
+def _gpu_driver() -> str:
+    try:
+        import subprocess as sp
+        out = sp.run(['nvidia-smi', '--query-gpu=driver_version', '--format=csv,noheader'],
+                     capture_output=True, text=True, timeout=6).stdout.strip().splitlines()
+        return out[0] if out else ''
+    except Exception:  # noqa: BLE001
+        return ''
+
+
+def _gpu_live() -> dict:
+    """Live per-GPU stats from nvidia-smi: {index: {used_mb, total_mb, util_pct}}."""
+    out = {}
+    try:
+        import subprocess as sp
+        r = sp.run(['nvidia-smi', '--query-gpu=index,memory.used,memory.total,utilization.gpu',
+                    '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=6).stdout.strip()
+        for line in r.splitlines():
+            parts = [p.strip() for p in line.split(',')]
+            if len(parts) == 4:
+                out[int(parts[0])] = {'used_mb': int(parts[1]), 'total_mb': int(parts[2]), 'util_pct': int(parts[3])}
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def list_gpus() -> list:
+    gpus = []
+    if torch.cuda.is_available():
+        driver = _gpu_driver()
+        live = _gpu_live()
+        for i in range(torch.cuda.device_count()):
+            p = torch.cuda.get_device_properties(i)
+            st = live.get(i)
+            if st is None:
+                try:
+                    free, total = torch.cuda.mem_get_info(torch.device('cuda:{}'.format(i)))
+                    st = {'used_mb': (total - free) // 1024 ** 2, 'total_mb': total // 1024 ** 2, 'util_pct': -1}
+                except Exception:  # noqa: BLE001
+                    st = {'used_mb': -1, 'total_mb': -1, 'util_pct': -1}
+            gpus.append({
+                'index': i,
+                'name': p.name,
+                'vram_gb': round(p.total_memory / 1024 ** 3, 1),
+                'driver': driver,
+                'vram_used_gb': round(st['used_mb'] / 1024, 1),
+                'vram_total_gb': round(st['total_mb'] / 1024, 1),
+                'util_pct': st['util_pct'],
+            })
+    return gpus
+
+
+def available_devices() -> list:
+    devs = [{'id': 'auto', 'label': '自动', 'available': True}]
+    backend = device_backend_label()
+    for g in list_gpus():
+        devs.append({
+            'id': 'cuda:{}'.format(g['index']),
+            'label': '{} {} · {} GB'.format(backend, g['index'], g['vram_gb']) if torch.cuda.device_count() > 1
+                else '{} · {} GB'.format(backend, g['vram_gb']),
+            'name': g['name'],
+            'available': True,
+        })
+    if torch.cuda.is_available():
+        devs.append({'id': 'cuda:0', 'label': backend, 'available': True, 'hidden': True})
+    else:
+        devs.append({'id': 'cuda:0', 'label': backend, 'available': False, 'hidden': True})
+    devs.append({'id': 'cpu', 'label': 'CPU', 'available': True})
+    return [d for d in devs if not d.get('hidden')]
+
+
+def resolve_device(pref: str) -> torch.device:
+    import re as _re
+    if pref == 'cpu':
+        return torch.device('cpu')
+    if pref in ('auto', 'cuda'):
+        return torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+    if _re.match(r'^cuda:\d+$', pref):
+        idx = int(pref.split(':')[1])
+        if idx < torch.cuda.device_count():
+            return torch.device(pref)
+    return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+
+def apply_device(pref: str) -> str:
+    """Move model modules to the resolved device. Returns active type."""
+    global device_pref, resident
+    if pref == 'cuda':
+        pref = 'cuda:0'
+    resolve_device(pref)  # raises nothing, falls back; validate explicitly below
+    device_pref = pref
+    dev = resolve_device(pref)
+    m = model.model
+    m.llm.to(dev)
+    m.flow.to(dev)
+    m.hift.to(dev)
+    m.device = dev
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+    resident = dev.type
+    save_settings()
+    return dev.type
+
+
+def settings_path() -> str:
+    os.makedirs(USER_DIR, exist_ok=True)
+    return os.path.join(USER_DIR, 'settings.json')
+
+
+auto_load = True
+
+
+def load_settings() -> None:
+    global keep_mode, device_pref, auto_load
+    try:
+        with open(settings_path(), encoding='utf-8') as f:
+            s = json.load(f)
+        if s.get('keep_mode') in ('always', 'idle', 'on_use'):
+            keep_mode = s['keep_mode']
+        if s.get('device') in ('auto', 'cuda', 'cpu'):
+            device_pref = s['device']
+        auto_load = bool(s.get('auto_load', True))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def save_settings() -> None:
+    existing = {}
+    try:
+        with open(settings_path(), encoding='utf-8') as f:
+            existing = json.load(f)
+    except Exception:  # noqa: BLE001
+        existing = {}
+    existing['keep_mode'] = keep_mode
+    existing['device'] = device_pref
+    existing['auto_load'] = auto_load
+    with open(settings_path(), 'w', encoding='utf-8') as f:
+        json.dump(existing, f)
+
+
+
+def offload_model() -> None:
+    """Move weights GPU -> CPU RAM to free VRAM (fast reload, no disk read)."""
+    global resident
+    if model is None or resident != 'cuda':
+        return
+    m = model.model
+    m.llm.to('cpu')
+    m.flow.to('cpu')
+    m.hift.to('cpu')
+    m.device = torch.device('cpu')
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+    resident = 'cpu'
+    print('[residency] offloaded to CPU RAM (VRAM freed)', flush=True)
+
+
+def load_model_to_gpu() -> None:
+    """Restore weights onto the resolved active device."""
+    global resident
+    if model is None:
+        return
+    dev = resolve_device(device_pref)
+    m = model.model
+    m.llm.to(dev)
+    m.flow.to(dev)
+    m.hift.to(dev)
+    m.device = dev
+    if dev.type == 'cuda' and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    resident = dev.type
+    if dev.type == 'cuda':
+        print('[residency] loaded back to GPU', flush=True)
+
+
+def ensure_resident() -> None:
+    if resident != 'cuda':
+        load_model_to_gpu()
+
+
+async def residency_task() -> None:
+    while True:
+        await asyncio.sleep(15)
+        if model is None:
+            continue
+        want = (keep_mode == 'on_use') or (
+            keep_mode == 'idle' and time.time() - last_used > IDLE_UNLOAD_SEC)
+        if want and resident == 'cuda' and not infer_lock.locked():
+            async with infer_lock:
+                want = (keep_mode == 'on_use') or (
+                    keep_mode == 'idle' and time.time() - last_used > IDLE_UNLOAD_SEC)
+                if want and resident == 'cuda':
+                    await asyncio.get_running_loop().run_in_executor(None, offload_model)
+
+MODEL_LABELS = {
+    'llm.rl.pt': 'RL（推荐）',
+    'llm.pt': 'Base 基础版',
+}
+
+
+def model_state_path() -> str:
+    os.makedirs(USER_DIR, exist_ok=True)
+    return os.path.join(USER_DIR, 'model_state.json')
+
+
+def list_llm_files() -> list:
+    """Scan model dir for any llm* weights the user dropped in."""
+    entries = []
+    seen = set()
+    if os.path.isdir(MODEL_DIR):
+        for name in sorted(os.listdir(MODEL_DIR)):
+            if not name.startswith('llm') or not name.endswith(('.pt', '.pth', '.safetensors')):
+                continue
+            path = os.path.join(MODEL_DIR, name)
+            entries.append({
+                'id': name,
+                'label': MODEL_LABELS.get(name, name.replace('llm.', '').replace('.pt', '').replace('.pth', '').replace('.safetensors', '')),
+                'file': name,
+                'size_gb': round(os.path.getsize(path) / 1024 ** 3, 2),
+            })
+    return entries
+
+
+def _load_state(path: str) -> dict:
+    if path.endswith('.safetensors'):
+        from safetensors.torch import load_file
+        return load_file(path)
+    try:
+        return torch.load(path, map_location='cpu', weights_only=True)
+    except Exception:
+        return torch.load(path, map_location='cpu', weights_only=False)
+
+
+def apply_model(mid: str) -> str:
+    """Rebuild the llm module and load the given weights. Returns label."""
+    global current_model_id
+    path = os.path.join(MODEL_DIR, mid)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(mid)
+    from hyperpyyaml import load_hyperpyyaml
+    with open(os.path.join(MODEL_DIR, 'cosyvoice3.yaml')) as f:
+        configs = load_hyperpyyaml(f, overrides={'qwen_pretrain_path': os.path.join(MODEL_DIR, 'CosyVoice-BlankEN')})
+    new_llm = configs['llm']
+    sd = _load_state(path)
+    new_llm.load_state_dict(sd, strict=True)
+    new_llm.to(model.model.device).eval()
+    old = model.model.llm
+    model.model.llm = new_llm
+    del old, sd, configs
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    current_model_id = mid
+    install_param_hooks()
+    with open(model_state_path(), 'w', encoding='utf-8') as f:
+        json.dump({'model_id': mid}, f)
+    label = MODEL_LABELS.get(mid, mid)
+    return label
+
+
+def user_voice_dir() -> str:
+    d = os.path.join(USER_DIR, 'voices')
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def favorites_path() -> str:
+    os.makedirs(USER_DIR, exist_ok=True)
+    return os.path.join(USER_DIR, 'favorites.json')
+
+
+def load_favorites() -> dict:
+    try:
+        with open(favorites_path(), encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_favorites(favs: dict) -> None:
+    with open(favorites_path(), 'w', encoding='utf-8') as f:
+        json.dump(favs, f, ensure_ascii=False, indent=2)
+
+
+def load_registry() -> list:
+    voices = []
+    favs = load_favorites()
+    for base, source in ((VOICE_DIR, 'preset'), (user_voice_dir(), 'user')):
+        if not os.path.isdir(base):
+            continue
+        for vid in sorted(os.listdir(base)):
+            meta_path = os.path.join(base, vid, 'meta.json')
+            wav_path = os.path.join(base, vid, 'prompt.wav')
+            if not (os.path.isfile(meta_path) and os.path.isfile(wav_path)):
+                continue
+            try:
+                with open(meta_path, encoding='utf-8') as f:
+                    meta = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                continue
+            meta['source'] = source
+            meta['dir'] = os.path.join(base, vid)
+            meta['favorite'] = bool(favs.get(vid, meta.get('favorite', False)))
+            voices.append(meta)
+    return voices
+
+
+def find_voice(vid: str) -> dict:
+    for v in load_registry():
+        if v['id'] == vid:
+            return v
+    raise HTTPException(404, 'voice not found: {}'.format(vid))
+
+
+def build_model() -> None:
+    """Construct modules and load weights (blocking, call under infer_lock)."""
+    global model, current_model_id
+    if model is not None:
+        return
+    t0 = time.time()
+    model = AutoModel(model_dir=MODEL_DIR)
+    rl = os.path.join(MODEL_DIR, 'llm.rl.pt')
+    if os.path.isfile(rl):
+        model.model.llm.load_state_dict(
+            torch.load(rl, map_location=model.model.device, weights_only=True), strict=True)
+        model.model.llm.to(model.model.device).eval()
+    current_model_id = 'llm.rl.pt'
+    install_param_hooks()
+    print('model ready in {:.0f}s (rl={})'.format(time.time() - t0, os.path.isfile(rl)), flush=True)
+    # restore last selected model if it differs from the default RL weights
+    try:
+        with open(model_state_path(), encoding='utf-8') as f:
+            saved = json.load(f).get('model_id')
+        if saved and saved != current_model_id and os.path.isfile(os.path.join(MODEL_DIR, saved)):
+            apply_model(saved)
+            print('restored model:', saved, flush=True)
+    except Exception as e:  # noqa: BLE001
+        print('model restore skipped:', e, flush=True)
+    if resolve_device(device_pref).type != 'cuda':
+        apply_device(device_pref)
+        print('[device] restored to', device_pref, flush=True)
+
+
+build_lock = threading.Lock()
+
+
+def get_model():
+    """Lazy model singleton; blocks until constructed+loaded on first call.
+    Uses a thread lock (callers already hold infer_lock on the event loop)."""
+    if model is None:
+        with build_lock:
+            if model is None:
+                build_model()
+    return model
+
+
+@app.on_event('startup')
+async def startup():
+    global device_pref
+    load_settings()
+    load_service_cfg()
+    if device_pref in ('cuda',) and torch.cuda.is_available():
+        device_pref = 'cuda:0'
+    if LAZY:
+        print('lazy mode: model will load on first use / explicit request', flush=True)
+    else:
+        async with infer_lock:
+            await asyncio.get_running_loop().run_in_executor(None, build_model)
+    asyncio.get_running_loop().create_task(residency_task())
+
+
+def _cpu_name() -> str:
+    import platform as _pl
+    import subprocess as sp
+    try:
+        out = sp.run(['powershell', '-NoProfile', '-Command',
+                      '(Get-CimInstance Win32_Processor).Name'],
+                     capture_output=True, text=True, timeout=8).stdout.strip()
+        if out:
+            return out
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        out = sp.run(['wmic', 'cpu', 'get', 'name'], capture_output=True, text=True, timeout=8).stdout
+        lines = [l.strip() for l in out.splitlines() if l.strip() and l.strip() != 'Name']
+        if lines:
+            return lines[0]
+    except Exception:  # noqa: BLE001
+        pass
+    return _pl.processor() or '未知 CPU'
+
+
+def _total_ram_gb() -> float:
+    import sys as _sys
+    if _sys.platform == 'win32':
+        import ctypes
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [('dwLength', ctypes.c_ulong), ('dwMemoryLoad', ctypes.c_ulong),
+                        ('ullTotalPhys', ctypes.c_ulonglong), ('ullAvailPhys', ctypes.c_ulonglong),
+                        ('ullTotalPageFile', ctypes.c_ulonglong), ('ullAvailPageFile', ctypes.c_ulonglong),
+                        ('ullTotalVirtual', ctypes.c_ulonglong), ('ullAvailVirtual', ctypes.c_ulonglong),
+                        ('ullAvailExtendedVirtual', ctypes.c_ulonglong)]
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+        return round(st.ullTotalPhys / 1024 ** 3, 1)
+    import os as _os
+    try:
+        return round(_os.sysconf('SC_PAGE_SIZE') * _os.sysconf('SC_PHYS_PAGES') / 1024 ** 3, 1)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+@app.get('/api/system')
+def system_info():
+    import platform as _pl
+    try:
+        import onnxruntime as _ort
+        ort_ver = _ort.__version__
+    except Exception:  # noqa: BLE001
+        ort_ver = ''
+    gpus = list_gpus()
+    torch_alloc_gb = 0
+    if torch.cuda.is_available():
+        try:
+            torch_alloc_gb = round(sum(
+                torch.cuda.memory_allocated(torch.device('cuda:{}'.format(i))) for i in range(torch.cuda.device_count())
+            ) / 1024 ** 3, 1)
+        except Exception:  # noqa: BLE001
+            torch_alloc_gb = 0
+    return {
+        'os': '{} {}'.format(_pl.system(), _pl.release()),
+        'cpu': {'name': _cpu_name(), 'cores': os.cpu_count()},
+        'ram_gb': _total_ram_gb(),
+        'python': _pl.python_version(),
+        'pytorch': torch.__version__,
+        'cuda_runtime': torch.version.cuda or '',
+        'rocm': getattr(torch.version, 'hip', None) or '',
+        'driver': gpus[0]['driver'] if gpus else '',
+        'onnxruntime': ort_ver,
+        'gpus': gpus,
+        'torch_alloc_gb': torch_alloc_gb,
+    }
+
+
+@app.get('/api/synth-log')
+def get_synth_log():
+    return list(synth_log)
+
+
+@app.get('/api/health')
+def health():
+    return {
+        'status': 'ok',
+        'model': current_model_id if model is not None else 'not_loaded',
+        'loaded': model is not None,
+        'device': resolve_device(device_pref).type,
+        'device_label': device_backend_label() if resolve_device(device_pref).type == 'cuda' else 'CPU',
+        'sample_rate': model.sample_rate if model else None,
+        'resident': resident,
+        'keep_mode': keep_mode,
+    }
+
+
+@app.get('/api/settings')
+def get_settings():
+    return {
+        'keep_mode': keep_mode,
+        'idle_minutes': IDLE_UNLOAD_SEC // 60,
+        'resident': resident,
+        'device': device_pref,
+        'active_device': resolve_device(device_pref).type,
+        'devices': available_devices(),
+        'auto_load': auto_load,
+        'model_loaded': model is not None,
+    }
+
+
+@app.post('/api/settings')
+async def set_settings(body: dict):
+    global keep_mode, auto_load
+    if 'auto_load' in body:
+        auto_load = bool(body['auto_load'])
+        save_settings()
+    mode = body.get('keep_mode')
+    device = body.get('device')
+    async with infer_lock:
+        if mode is not None:
+            if mode not in ('always', 'idle', 'on_use'):
+                raise HTTPException(400, 'keep_mode must be always | idle | on_use')
+            keep_mode = mode
+            save_settings()
+            if mode == 'always' and resident != resolve_device(device_pref).type:
+                await asyncio.get_running_loop().run_in_executor(None, load_model_to_gpu)
+            elif mode == 'on_use' and resident == 'cuda':
+                await asyncio.get_running_loop().run_in_executor(None, offload_model)
+        if device is not None:
+            import re as _re
+            if device == 'cuda':
+                device = 'cuda:0'
+            valid = device in ('auto', 'cpu') or _re.match(r'^cuda:\d+$', device)
+            if not valid:
+                raise HTTPException(400, 'device must be auto | cuda:N | cpu')
+            if device.startswith('cuda:'):
+                idx = int(device.split(':')[1])
+                if not torch.cuda.is_available() or idx >= torch.cuda.device_count():
+                    raise HTTPException(400, '设备 {} 不存在（检测到 {} 张 GPU）'.format(
+                        device, torch.cuda.device_count() if torch.cuda.is_available() else 0))
+            await asyncio.get_running_loop().run_in_executor(None, apply_device, device)
+    return {'keep_mode': keep_mode, 'resident': resident, 'device': device_pref,
+            'active_device': resolve_device(device_pref).type}
+
+
+@app.get('/api/models')
+def models():
+    return {'current': current_model_id, 'models': list_llm_files()}
+
+
+@app.post('/api/model')
+async def switch_model(body: dict):
+    mid = body.get('id')
+    if not mid:
+        raise HTTPException(400, 'id required')
+
+    def run():
+        return apply_model(mid)
+
+    async with infer_lock:
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, lambda: (get_model(), run()))
+        except FileNotFoundError:
+            raise HTTPException(404, 'model file not found: {}'.format(mid))
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(400, '加载失败（文件与当前运行时不兼容）：{}'.format(e))
+    return {'current': current_model_id}
+
+
+@app.get('/api/voices')
+def voices():
+    return [{'id': v['id'], 'name': v['name'], 'tags': v.get('tags', []), 'cat': v.get('cat', 'user'),
+             'hue': v.get('hue', 24), 'art': v.get('art', 'bars'), 'duration': v.get('duration', 0),
+             'plays': v.get('plays', ''), 'favorite': bool(v.get('favorite')), 'source': v['source']}
+            for v in load_registry()]
+
+
+@app.get('/api/voices/{vid}/sample')
+def voice_sample(vid: str):
+    v = find_voice(vid)
+    path = os.path.join(v['dir'], 'sample.wav')
+    if not os.path.isfile(path):
+        path = os.path.join(v['dir'], 'prompt.wav')
+    return FileResponse(path, media_type='audio/wav')
+
+
+import re
+
+
+def split_sentences(text: str, min_len: int = 18) -> list:
+    parts = re.split(r'(?<=[。！？；\n])|(?<=[.!?])\s+', text)
+    parts = [p.strip() for p in parts if p.strip()]
+    out, buf = [], ''
+    for p in parts:
+        buf += p
+        if len(buf) >= min_len:
+            out.append(buf)
+            buf = ''
+    if buf:
+        if out and len(buf) < 8:
+            out[-1] += buf
+        else:
+            out.append(buf)
+    return out or ([text] if text else [])
+
+
+# per-request generation params (applied under infer_lock)
+current_params = {
+    'top_k': 25,          # LLM sampling top-k
+    'flow_steps': 10,     # flow ODE steps (n_timesteps)
+    'max_ratio': 20,      # max speech-token / text-token ratio
+    'min_ratio': 2,       # min ratio
+}
+
+
+def install_param_hooks() -> None:
+    """Inject runtime params into llm inference kwargs and flow decoder steps."""
+    llm = model.model.llm
+    if not getattr(llm, '_studio_hooked', False):
+        _orig = llm.inference
+
+        def _inference(*a, **kw):
+            kw.setdefault('sampling', current_params['top_k'])
+            kw.setdefault('max_token_text_ratio', current_params['max_ratio'])
+            kw.setdefault('min_token_text_ratio', current_params['min_ratio'])
+            return _orig(*a, **kw)
+
+        llm.inference = _inference
+        llm._studio_hooked = True
+    flow = model.model.flow
+    dec = flow.decoder
+    if not getattr(dec, '_studio_hooked', False):
+        _orig_fwd = dec.forward
+
+        def _forward(*a, **kw):
+            kw['n_timesteps'] = current_params['flow_steps']
+            return _orig_fwd(*a, **kw)
+
+        dec.forward = _forward
+        dec._studio_hooked = True
+
+
+def build_gen(text: str, v: dict, p: dict):
+    """Sentence-wise generation, yielding per-sentence chunks.
+
+    p: speed, seed, instruct, text_frontend, sent_min_len
+    Model-internal stream mode deadlocks on Windows (CUDA streams across
+    threads); sentence splitting gives the same streaming UX on a proven path.
+    """
+    if len(text) > MAX_TEXT_LEN:
+        raise HTTPException(400, 'text too long (max {} chars)'.format(MAX_TEXT_LEN))
+    prompt_wav = os.path.join(v['dir'], 'prompt.wav')
+    torch.manual_seed(p.get('seed', 0))
+    prompt_text = '{}{}{}'.format(SYS_PROMPT, EOP, v.get('prompt_text', ''))
+    text_frontend = bool(p.get('text_frontend', True))
+    for sent in split_sentences(text, p.get('sent_min_len', 18)):
+        if p.get('instruct'):
+            full = '{} {}{}'.format(SYS_PROMPT, p['instruct'], EOP)
+            gen = model.inference_instruct2(sent, full, prompt_wav, stream=False,
+                                            speed=p.get('speed', 1.0), text_frontend=text_frontend)
+        else:
+            gen = model.inference_zero_shot(sent, prompt_text, prompt_wav, stream=False,
+                                            speed=p.get('speed', 1.0), text_frontend=text_frontend)
+        for out in gen:
+            yield out['tts_speech']
+
+
+def to_pcm16(t: torch.Tensor) -> bytes:
+    x = t.numpy().flatten().clip(-1, 1)
+    return (x * 32767).astype(np.int16).tobytes()
+
+
+def _parse_params(req: dict) -> dict:
+    gd = service_cfg['gen_defaults']
+    try:
+        return {
+            'speed': float(req.get('speed', gd['speed'])),
+            'seed': int(req.get('seed', 0)),
+            'instruct': str(req.get('instruct', '') or ''),
+            'text_frontend': bool(req.get('text_frontend', gd['text_frontend'])),
+            'sent_min_len': int(req.get('sent_min_len', gd['sent_min_len'])),
+            'stream': bool(req.get('stream', gd['stream'])),
+            'top_k': max(1, min(100, int(req.get('top_k', gd['top_k'])))),
+            'flow_steps': max(2, min(40, int(req.get('flow_steps', gd['flow_steps'])))),
+            'max_ratio': max(2, min(60, int(req.get('max_ratio', gd['max_ratio'])))),
+            'min_ratio': max(1, min(20, int(req.get('min_ratio', gd['min_ratio'])))),
+        }
+    except (TypeError, ValueError):
+        raise HTTPException(400, 'invalid generation params')
+
+
+@app.post('/api/tts')
+async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed: int = 0, instruct: str = '',
+                   text_frontend: bool = None, sent_min_len: int = None, top_k: int = None,
+                   flow_steps: int = None, max_ratio: int = None, min_ratio: int = None,
+                   request: Request = None):
+    if not service_cfg['tts_enabled']:
+        raise HTTPException(409, '流式合成服务已停用')
+    voice_id = voice_id or service_cfg['default_voice_id']
+    v = find_voice(voice_id)
+    ip = request.client.host if request and request.client else '?'
+    entry = log_synth_start(ip, v['name'], text)
+    p = _parse_params({k: val for k, val in {
+        'speed': speed, 'instruct': instruct, 'text_frontend': text_frontend,
+        'sent_min_len': sent_min_len, 'top_k': top_k, 'flow_steps': flow_steps,
+        'max_ratio': max_ratio, 'min_ratio': min_ratio, 'seed': seed}.items() if val is not None})
+    chunks = []
+
+    def run():
+        global last_used
+        last_used = time.time()
+        get_model()
+        ensure_resident()
+        for speech in build_gen(text, v, p):
+            chunks.append(speech)
+        last_used = time.time()
+
+    try:
+        async with infer_lock:
+            await asyncio.get_running_loop().run_in_executor(None, run)
+        entry['duration'] = round(sum(c.shape[1] for c in chunks) / model.sample_rate, 2)
+        entry['ok'] = True
+    except Exception:
+        entry['ok'] = False
+        raise
+    speech = torch.cat(chunks, dim=1)
+    import io
+    buf = io.BytesIO()
+    torchaudio.save(buf, speech, model.sample_rate, format='wav')
+    from fastapi.responses import Response
+    return Response(
+        content=buf.getvalue(),
+        media_type='audio/wav',
+        headers={'X-Duration': str(speech.shape[1] / model.sample_rate)},
+    )
+
+
+@app.websocket('/api/ws')
+async def ws_stream(ws: WebSocket):
+    # http middleware does not cover websocket handshakes: enforce key here
+    if service_cfg['auth_enabled'] and service_cfg['api_key']:
+        auth = ws.headers.get('authorization', '')
+        token = ws.query_params.get('token', '')
+        key = service_cfg['api_key']
+        if auth != 'Bearer {}'.format(key) and token != key:
+            await ws.close(code=4401)
+            return
+    await ws.accept()
+    try:
+        while True:
+            req = json.loads(await ws.receive_text())
+            if req.get('type') != 'tts':
+                await ws.send_json({'type': 'error', 'message': 'unknown request type'})
+                continue
+            if not service_cfg['tts_enabled']:
+                await ws.send_json({'type': 'error', 'message': '流式合成服务已停用'})
+                continue
+            vid = req.get('voice_id', '') or service_cfg['default_voice_id']
+            text = req.get('text', '')
+            p = _parse_params(req)
+            try:
+                v = find_voice(vid)
+            except HTTPException:
+                await ws.send_json({'type': 'error', 'message': 'voice not found'})
+                continue
+
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue = asyncio.Queue()
+            DONE = object()
+
+            def worker():
+                global last_used
+                entry = None
+                try:
+                    last_used = time.time()
+                    get_model()
+                    ensure_resident()
+                    ws_ip = ws.client.host if ws.client else '?'
+                    entry = log_synth_start(ws_ip, v['name'], text)
+                    # per-request model params under the infer lock
+                    current_params['top_k'] = p['top_k']
+                    current_params['flow_steps'] = p['flow_steps']
+                    current_params['max_ratio'] = p['max_ratio']
+                    current_params['min_ratio'] = p['min_ratio']
+                    total = 0
+                    sr = model.sample_rate
+                    t_start = time.time()
+                    first_ms = None
+                    pending = []
+                    loop.call_soon_threadsafe(queue.put_nowait, {'type': 'start', 'sample_rate': sr})
+                    for speech in build_gen(text, v, p):
+                        pcm = to_pcm16(speech)
+                        total += speech.shape[1]
+                        if first_ms is None:
+                            first_ms = round((time.time() - t_start) * 1000)
+                        if p['stream']:
+                            loop.call_soon_threadsafe(queue.put_nowait, pcm)
+                        else:
+                            pending.append(pcm)
+                    if not p['stream']:
+                        for chunk in pending:
+                            loop.call_soon_threadsafe(queue.put_nowait, chunk)
+                    total_ms = round((time.time() - t_start) * 1000)
+                    duration = round(total / sr, 2)
+                    loop.call_soon_threadsafe(queue.put_nowait, {
+                        'type': 'done', 'duration': duration,
+                        'first_ms': first_ms if first_ms is not None else total_ms,
+                        'total_ms': total_ms,
+                        'rtf': round(total_ms / 1000 / duration, 3) if duration > 0 else None,
+                    })
+                    last_used = time.time()
+                except Exception as e:  # noqa: BLE001
+                    if entry:
+                        entry['ok'] = False
+                    loop.call_soon_threadsafe(queue.put_nowait, {'type': 'error', 'message': str(e)})
+                finally:
+                    loop.call_soon_threadsafe(queue.put_nowait, DONE)
+
+            async with infer_lock:
+                ws_send_task = None
+                loop.run_in_executor(None, worker)
+                while True:
+                    item = await queue.get()
+                    if item is DONE:
+                        break
+                    if isinstance(item, (bytes, bytearray)):
+                        ws_send_task = asyncio.ensure_future(ws.send_bytes(item))
+                    else:
+                        if ws_send_task is not None:
+                            await ws_send_task
+                            ws_send_task = None
+                        await ws.send_json(item)
+                if ws_send_task is not None:
+                    await ws_send_task
+    except WebSocketDisconnect:
+        return
+
+
+@app.post('/api/clone')
+async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name: str = Form(...),
+                tags: str = Form('')):
+    if not prompt_text.strip():
+        raise HTTPException(400, 'prompt_text is required')
+    vid = 'u_{}_{}'.format(int(time.time()), uuid.uuid4().hex[:6])
+    vdir = os.path.join(user_voice_dir(), vid)
+    os.makedirs(vdir, exist_ok=True)
+    tmp = os.path.join(vdir, 'upload.tmp')
+    with open(tmp, 'wb') as f:
+        shutil.copyfileobj(wav.file, f)
+    try:
+        speech, sr = torchaudio.load(tmp)
+    except Exception:
+        os.remove(tmp)
+        raise HTTPException(400, 'cannot decode audio file')
+    if speech.shape[0] > 1:
+        speech = speech.mean(dim=0, keepdim=True)
+    if sr != model.sample_rate:
+        speech = torchaudio.functional.resample(speech, sr, model.sample_rate)
+    if speech.shape[1] / model.sample_rate > 30:
+        speech = speech[:, :int(30 * model.sample_rate)]
+    torchaudio.save(os.path.join(vdir, 'prompt.wav'), speech, model.sample_rate)
+    torchaudio.save(os.path.join(vdir, 'sample.wav'), speech, model.sample_rate)
+    os.remove(tmp)
+    meta = {
+        'id': vid, 'name': name.strip() or '我的音色',
+        'tags': [t for t in tags.replace(',', ' ').split() if t][:4] or ['克隆'],
+        'hue': int(time.time()) % 360, 'art': 'rings', 'cat': 'user',
+        'prompt_text': prompt_text.strip(),
+        'duration': round(speech.shape[1] / model.sample_rate, 2),
+        'plays': '', 'favorite': False, 'created_at': int(time.time()),
+    }
+    with open(os.path.join(vdir, 'meta.json'), 'w', encoding='utf-8') as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    return meta
+
+
+@app.post('/api/voices/{vid}')
+async def update_voice(vid: str, body: dict):
+    v = find_voice(vid)
+    result = dict(v)
+    # favorite applies to every voice (preset + user), stored in favorites.json
+    if 'favorite' in body:
+        favs = load_favorites()
+        if body['favorite']:
+            favs[vid] = True
+        else:
+            favs.pop(vid, None)
+        save_favorites(favs)
+        result['favorite'] = bool(body['favorite'])
+    # rename / retag only for user-cloned voices
+    if 'name' in body or 'tags' in body:
+        if v['source'] != 'user':
+            raise HTTPException(400, 'preset voices cannot be renamed')
+        meta_path = os.path.join(v['dir'], 'meta.json')
+        with open(meta_path, encoding='utf-8') as f:
+            meta = json.load(f)
+        if 'name' in body:
+            meta['name'] = body['name']
+        if 'tags' in body:
+            meta['tags'] = body['tags']
+        with open(meta_path, 'w', encoding='utf-8') as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        result.update({k: body[k] for k in ('name', 'tags') if k in body})
+    return result
+
+
+@app.delete('/api/voices/{vid}')
+async def delete_voice(vid: str):
+    v = find_voice(vid)
+    if v['source'] != 'user':
+        raise HTTPException(400, 'preset voices cannot be deleted')
+    favs = load_favorites()
+    favs.pop(vid, None)
+    save_favorites(favs)
+    shutil.rmtree(v['dir'], ignore_errors=True)
+    return {'deleted': vid}
+
+
+if __name__ == '__main__':
+    host = '0.0.0.0' if service_cfg.get('listen') == 'lan' else '127.0.0.1'
+    uvicorn.run(app, host=host, port=PORT, log_level='info')
