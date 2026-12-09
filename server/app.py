@@ -557,13 +557,43 @@ def save_favorites(favs: dict) -> None:
         json.dump(favs, f, ensure_ascii=False, indent=2)
 
 
+def hidden_path() -> str:
+    os.makedirs(USER_DIR, exist_ok=True)
+    return os.path.join(USER_DIR, 'hidden_voices.json')
+
+
+def load_hidden() -> list:
+    """Preset ids the user removed from the library.
+
+    Presets ship inside the install directory, so "delete" means hide: the
+    files stay put and the id can be restored later, which also keeps a
+    clipboard of the shipped assets intact for upgrades.
+    """
+    try:
+        with open(hidden_path(), encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(data, list):
+        return []
+    return [x for x in data if isinstance(x, str) and x]
+
+
+def save_hidden(ids) -> None:
+    with open(hidden_path(), 'w', encoding='utf-8') as f:
+        json.dump(sorted({x for x in ids if isinstance(x, str) and x}), f, ensure_ascii=False, indent=2)
+
+
 def load_registry() -> list:
     voices = []
     favs = load_favorites()
+    hidden = set(load_hidden())
     for base, source in ((VOICE_DIR, 'preset'), (user_voice_dir(), 'user')):
         if not os.path.isdir(base):
             continue
         for vid in sorted(os.listdir(base)):
+            if vid in hidden:
+                continue
             meta_path = os.path.join(base, vid, 'meta.json')
             wav_path = os.path.join(base, vid, 'prompt.wav')
             if not (os.path.isfile(meta_path) and os.path.isfile(wav_path)):
@@ -585,6 +615,21 @@ def find_voice(vid: str) -> dict:
         if v['id'] == vid:
             return v
     raise HTTPException(404, 'voice not found: {}'.format(vid))
+
+
+def resolve_voice(vid: str) -> dict:
+    """find_voice, but a stale/absent id falls back to the first available voice.
+
+    The service default can point at a preset the user has since removed; that
+    must degrade to "some voice" instead of failing the request.
+    """
+    try:
+        return find_voice(vid) if vid else load_registry()[0]
+    except (HTTPException, IndexError):
+        voices = load_registry()
+        if not voices:
+            raise HTTPException(400, '音色库为空，先在声音广场保留至少一个音色')
+        return voices[0]
 
 
 def build_model() -> None:
@@ -841,6 +886,22 @@ def voices():
             for v in load_registry()]
 
 
+@app.get('/api/voices/hidden')
+def hidden_voices():
+    """Presets the user removed that still exist on disk (restorable)."""
+    return {'ids': [i for i in load_hidden() if os.path.isdir(os.path.join(VOICE_DIR, i))]}
+
+
+@app.post('/api/voices/hidden/restore')
+def restore_voices(body: dict = None):
+    """Put removed presets back. Without `ids` everything comes back."""
+    wanted = body.get('ids') if isinstance(body, dict) else None
+    hidden = load_hidden()
+    keep = [i for i in hidden if isinstance(wanted, list) and i not in wanted]
+    save_hidden(keep)
+    return {'restored': len(hidden) - len(keep), 'hidden': keep}
+
+
 @app.get('/api/voices/{vid}/sample')
 def voice_sample(vid: str):
     v = find_voice(vid)
@@ -966,8 +1027,13 @@ async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed
     ip = request.client.host if request and request.client else '?'
     if not service_cfg['tts_enabled'] and not is_local_ip(ip):
         raise HTTPException(409, '对外合成接口已停用')
-    voice_id = voice_id or service_cfg['default_voice_id']
-    v = find_voice(voice_id)
+    wanted = voice_id or service_cfg['default_voice_id']
+    try:
+        v = find_voice(wanted) if wanted else resolve_voice('')
+    except HTTPException:
+        if voice_id:
+            raise  # the caller named this voice; a 404 is the honest answer
+        v = resolve_voice('')  # the stored default points at a removed preset
     entry = log_synth_start(ip, v['name'], text)
     p = _parse_params({k: val for k, val in {
         'speed': speed, 'instruct': instruct, 'text_frontend': text_frontend,
@@ -1025,14 +1091,17 @@ async def ws_stream(ws: WebSocket):
             if not service_cfg['tts_enabled'] and not is_local_ip(ws_ip):
                 await ws.send_json({'type': 'error', 'message': '对外合成接口已停用'})
                 continue
-            vid = req.get('voice_id', '') or service_cfg['default_voice_id']
+            asked = req.get('voice_id', '')
+            vid = asked or service_cfg['default_voice_id']
             text = req.get('text', '')
             p = _parse_params(req)
             try:
-                v = find_voice(vid)
+                v = find_voice(vid) if vid else resolve_voice('')
             except HTTPException:
-                await ws.send_json({'type': 'error', 'message': 'voice not found'})
-                continue
+                if asked:
+                    await ws.send_json({'type': 'error', 'message': 'voice not found'})
+                    continue
+                v = resolve_voice('')  # stale default: speak with whatever is left
 
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue = asyncio.Queue()
@@ -1221,14 +1290,25 @@ async def update_voice(vid: str, body: dict):
 
 @app.delete('/api/voices/{vid}')
 async def delete_voice(vid: str):
+    """Remove a voice from the library.
+
+    Cloned voices are the user's own data, so they are deleted outright.
+    Presets ship with the installer: deleting those files would be
+    unrecoverable (and break the next upgrade), so they are hidden instead and
+    can be restored from 声音广场.
+    """
     v = find_voice(vid)
-    if v['source'] != 'user':
-        raise HTTPException(400, 'preset voices cannot be deleted')
     favs = load_favorites()
     favs.pop(vid, None)
     save_favorites(favs)
-    shutil.rmtree(v['dir'], ignore_errors=True)
-    return {'deleted': vid}
+    if v['source'] == 'user':
+        shutil.rmtree(v['dir'], ignore_errors=True)
+        return {'deleted': vid, 'hidden': False}
+    hidden = load_hidden()
+    if vid not in hidden:
+        hidden.append(vid)
+    save_hidden(hidden)
+    return {'deleted': vid, 'hidden': True}
 
 
 if __name__ == '__main__':
