@@ -14,7 +14,6 @@
 import logging
 import random
 
-import pyarrow.parquet as pq
 from io import BytesIO
 import numpy as np
 import whisper
@@ -42,6 +41,9 @@ def parquet_opener(data, mode='train'):
         assert 'src' in sample
         url = sample['src']
         try:
+            # pyarrow is training-data plumbing only; importing it at module
+            # scope broke inference-only envs (desktop app ships without it).
+            import pyarrow.parquet as pq
             for df in pq.ParquetFile(url).iter_batches(batch_size=64):
                 df = df.to_pandas()
                 for i in range(len(df)):

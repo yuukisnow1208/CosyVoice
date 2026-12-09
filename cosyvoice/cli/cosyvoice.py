@@ -16,12 +16,28 @@ import time
 from typing import Generator
 from tqdm import tqdm
 from hyperpyyaml import load_hyperpyyaml
-from modelscope import snapshot_download
 import torch
 from cosyvoice.cli.frontend import CosyVoiceFrontEnd
 from cosyvoice.cli.model import CosyVoiceModel, CosyVoice2Model, CosyVoice3Model
 from cosyvoice.utils.file_utils import logging
 from cosyvoice.utils.class_utils import get_model_type
+
+
+def snapshot_download(model_id):
+    """Fetch a model by id when a local path was not supplied.
+
+    The desktop app always ships pre-downloaded weights, so this is only a
+    fallback for `AutoModel('iic/CosyVoice2-0.5B')`-style calls. Importing
+    modelscope at module scope used to make the whole server fail to boot on
+    environments that only had huggingface_hub installed (the bundled GPU/CPU
+    site-packages do not include modelscope).
+    """
+    try:
+        from modelscope import snapshot_download as _dl
+        return _dl(model_id)
+    except ImportError:
+        from huggingface_hub import snapshot_download as _dl
+        return _dl(model_id)
 
 
 class CosyVoice:
