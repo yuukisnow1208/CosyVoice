@@ -149,8 +149,13 @@ synth_log = []
 SYNTH_LOG_MAX = 200
 
 
+def is_local_ip(ip: str) -> bool:
+    """Requests coming from this machine (the Studio app itself, local tools)."""
+    return ip in ('127.0.0.1', '::1', 'localhost')
+
+
 def log_synth_start(ip: str, voice_name: str, text: str) -> dict:
-    src = 'local' if ip in ('127.0.0.1', '::1') else 'external'
+    src = 'local' if is_local_ip(ip) else 'external'
     entry = {'id': uuid.uuid4().hex[:10], 'ts': time.time(), 'source': src, 'ip': ip,
              'voice': voice_name, 'text': text[:160], 'duration': None, 'ok': None}
     synth_log.insert(0, entry)
@@ -955,11 +960,14 @@ async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed
                    text_frontend: bool = None, sent_min_len: int = None, top_k: int = None,
                    flow_steps: int = None, max_ratio: int = None, min_ratio: int = None,
                    request: Request = None):
-    if not service_cfg['tts_enabled']:
-        raise HTTPException(409, '流式合成服务已停用')
+    # The switch is the *external* endpoint switch: the desktop app talks to this
+    # same server over loopback and must keep working when the port is closed to
+    # other machines.
+    ip = request.client.host if request and request.client else '?'
+    if not service_cfg['tts_enabled'] and not is_local_ip(ip):
+        raise HTTPException(409, '对外合成接口已停用')
     voice_id = voice_id or service_cfg['default_voice_id']
     v = find_voice(voice_id)
-    ip = request.client.host if request and request.client else '?'
     entry = log_synth_start(ip, v['name'], text)
     p = _parse_params({k: val for k, val in {
         'speed': speed, 'instruct': instruct, 'text_frontend': text_frontend,
@@ -998,6 +1006,7 @@ async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed
 
 @app.websocket('/api/ws')
 async def ws_stream(ws: WebSocket):
+    ws_ip = ws.client.host if ws.client else '?'
     # http middleware does not cover websocket handshakes: enforce key here
     if service_cfg['auth_enabled'] and service_cfg['api_key']:
         auth = ws.headers.get('authorization', '')
@@ -1013,8 +1022,8 @@ async def ws_stream(ws: WebSocket):
             if req.get('type') != 'tts':
                 await ws.send_json({'type': 'error', 'message': 'unknown request type'})
                 continue
-            if not service_cfg['tts_enabled']:
-                await ws.send_json({'type': 'error', 'message': '流式合成服务已停用'})
+            if not service_cfg['tts_enabled'] and not is_local_ip(ws_ip):
+                await ws.send_json({'type': 'error', 'message': '对外合成接口已停用'})
                 continue
             vid = req.get('voice_id', '') or service_cfg['default_voice_id']
             text = req.get('text', '')
@@ -1036,7 +1045,6 @@ async def ws_stream(ws: WebSocket):
                     last_used = time.time()
                     get_model()
                     ensure_resident()
-                    ws_ip = ws.client.host if ws.client else '?'
                     entry = log_synth_start(ws_ip, v['name'], text)
                     # per-request model params under the infer lock
                     current_params['top_k'] = p['top_k']
