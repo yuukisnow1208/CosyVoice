@@ -1125,8 +1125,16 @@ async def ws_stream(ws: WebSocket):
                     t_start = time.time()
                     first_ms = None
                     pending = []
-                    loop.call_soon_threadsafe(queue.put_nowait, {'type': 'start', 'sample_rate': sr})
-                    for speech in build_gen(text, v, p):
+                    # The model generates one sentence at a time (per-sentence
+                    # streaming, see build_gen), so a sentence is the smallest
+                    # unit of work that actually exists. Tell the client how
+                    # many there are up front, then report each finished one:
+                    # that is a real fraction of the job, not an estimate.
+                    total_sents = max(1, len(split_sentences(text, p['sent_min_len'])))
+                    loop.call_soon_threadsafe(queue.put_nowait, {
+                        'type': 'start', 'sample_rate': sr, 'sentences': total_sents,
+                    })
+                    for done_n, speech in enumerate(build_gen(text, v, p), 1):
                         pcm = to_pcm16(speech)
                         total += speech.shape[1]
                         if first_ms is None:
@@ -1135,6 +1143,10 @@ async def ws_stream(ws: WebSocket):
                             loop.call_soon_threadsafe(queue.put_nowait, pcm)
                         else:
                             pending.append(pcm)
+                        if done_n < total_sents:
+                            loop.call_soon_threadsafe(queue.put_nowait, {
+                                'type': 'progress', 'done': done_n, 'total': total_sents,
+                            })
                     if not p['stream']:
                         for chunk in pending:
                             loop.call_soon_threadsafe(queue.put_nowait, chunk)
