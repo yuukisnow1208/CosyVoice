@@ -74,6 +74,14 @@ infer_lock = asyncio.Lock()  # the model is single-tenant
 LAZY = os.environ.get('COSYVOICE_LAZY', '0') == '1'
 current_model_id = 'llm.rl.pt'
 
+# --- warm-up telemetry ---------------------------------------------------------
+# Loading the model blocks for 15–60 s. It used to run inside the startup hook,
+# which meant uvicorn did not even bind the port until the weights were in VRAM
+# — the desktop app showed a dead "离线" for a minute. The port now opens first
+# and the load runs in the background; /api/health reports this state so the UI
+# can show a progress ring instead of a red dot.
+warmup = {'state': 'idle', 't0': 0.0, 'secs': 0.0, 'error': ''}
+
 # --- VRAM residency: always | idle (unload after N min idle) | on_use (unload after each use)
 keep_mode = 'always'
 IDLE_UNLOAD_SEC = 5 * 60
@@ -616,6 +624,26 @@ def get_model():
     return model
 
 
+async def warm_model() -> None:
+    """Load the model in the background so the port is usable immediately."""
+    warmup['state'] = 'loading'
+    warmup['t0'] = time.time()
+    warmup['error'] = ''
+    try:
+        async with infer_lock:
+            await asyncio.get_running_loop().run_in_executor(None, build_model)
+        warmup['state'] = 'ready'
+        print('warmup ready in {:.0f}s'.format(time.time() - warmup['t0']), flush=True)
+    except Exception as e:  # noqa: BLE001
+        warmup['state'] = 'error'
+        warmup['error'] = str(e)[:400] or e.__class__.__name__
+        print('warmup failed:', repr(e), flush=True)
+        import traceback
+        traceback.print_exc()
+    finally:
+        warmup['secs'] = round(time.time() - warmup['t0'], 1)
+
+
 @app.on_event('startup')
 async def startup():
     global device_pref
@@ -626,8 +654,8 @@ async def startup():
     if LAZY:
         print('lazy mode: model will load on first use / explicit request', flush=True)
     else:
-        async with infer_lock:
-            await asyncio.get_running_loop().run_in_executor(None, build_model)
+        # fire and forget: uvicorn binds and /api/health answers right away
+        asyncio.get_running_loop().create_task(warm_model())
     asyncio.get_running_loop().create_task(residency_task())
 
 
@@ -716,6 +744,9 @@ def health():
         'status': 'ok',
         'model': current_model_id if model is not None else 'not_loaded',
         'loaded': model is not None,
+        'warmup': warmup['state'],
+        'warmup_secs': warmup['secs'],
+        'warmup_error': warmup['error'],
         'device': resolve_device(device_pref).type,
         'device_label': device_backend_label() if resolve_device(device_pref).type == 'cuda' else 'CPU',
         'sample_rate': model.sample_rate if model else None,
