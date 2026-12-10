@@ -47,6 +47,8 @@ def find_model_dir() -> str:
     COSYVOICE_MODEL_DIR override) rather than a re-download.
     """
     env = os.environ.get('COSYVOICE_MODEL_DIR')
+    if env == 'none':  # explicit opt-out: used to smoke-test the model-less boot
+        raise RuntimeError('模型尚未下载（COSYVOICE_MODEL_DIR=none）')
     if env and os.path.isfile(os.path.join(env, 'cosyvoice3.yaml')):
         return env
     roots = [
@@ -68,7 +70,23 @@ def find_model_dir() -> str:
         + '，也可用环境变量 COSYVOICE_MODEL_DIR 指定。')
 
 
-MODEL_DIR = find_model_dir()
+class ModelUnavailable(RuntimeError):
+    """Raised when no weights are on disk.
+
+    The app ships without models now (they are downloaded on first run), so a
+    missing model dir must NOT be fatal at import time — otherwise uvicorn dies
+    before it binds the port and the UI only ever sees "后端离线", with no way
+    to reach the downloader that would fix it.
+    """
+
+
+try:
+    MODEL_DIR = find_model_dir()
+    MODEL_ERROR = ''
+except RuntimeError as _e:  # noqa: BLE001
+    MODEL_DIR = ''
+    MODEL_ERROR = str(_e)
+    print('[model] not found, server starts in model-less mode:', _e, flush=True)
 VOICE_DIR = os.environ.get('COSYVOICE_VOICE_DIR', 'E:/CosyVoice3/studio/resources/voices')
 USER_DIR = os.environ.get('COSYVOICE_USER_DIR', 'E:/CosyVoice3/studio/data')
 PORT = int(os.environ.get('COSYVOICE_PORT', '51701'))
@@ -82,6 +100,17 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=['*'], allow_methods=['*'], allow_headers=['*'],
 )
+
+
+@app.exception_handler(ModelUnavailable)
+async def _model_unavailable(_req: Request, exc: ModelUnavailable):
+    """503 + a machine-readable code so the UI can offer the downloader."""
+    from fastapi.responses import JSONResponse
+    return JSONResponse(
+        status_code=503,
+        content={'detail': {'code': 'model_missing', 'message': str(exc)}},
+    )
+
 
 model: AutoModel = None
 infer_lock = asyncio.Lock()  # the model is single-tenant
@@ -524,6 +553,8 @@ def _load_state(path: str) -> dict:
 def apply_model(mid: str) -> str:
     """Rebuild the llm module and load the given weights. Returns label."""
     global current_model_id
+    if not MODEL_DIR:
+        raise ModelUnavailable(MODEL_ERROR or '模型尚未下载')
     path = os.path.join(MODEL_DIR, mid)
     if not os.path.isfile(path):
         raise FileNotFoundError(mid)
@@ -651,6 +682,8 @@ def build_model() -> None:
     global model, current_model_id
     if model is not None:
         return
+    if not MODEL_DIR:
+        raise ModelUnavailable(MODEL_ERROR or '模型尚未下载')
     t0 = time.time()
     model = AutoModel(model_dir=MODEL_DIR)
     rl = os.path.join(MODEL_DIR, 'llm.rl.pt')
@@ -690,6 +723,10 @@ def get_model():
 
 async def warm_model() -> None:
     """Load the model in the background so the port is usable immediately."""
+    if not MODEL_DIR:
+        warmup['state'] = 'missing'
+        warmup['error'] = MODEL_ERROR or '模型尚未下载'
+        return
     warmup['state'] = 'loading'
     warmup['t0'] = time.time()
     warmup['error'] = ''
@@ -808,8 +845,10 @@ def health():
         'status': 'ok',
         'model': current_model_id if model is not None else 'not_loaded',
         # which drop is on disk: the llm filenames are identical across versions
-        'model_version': os.path.basename(MODEL_DIR),
+        'model_version': os.path.basename(MODEL_DIR) if MODEL_DIR else None,
         'model_dir': MODEL_DIR,
+        'model_missing': not MODEL_DIR,
+        'model_error': MODEL_ERROR if not MODEL_DIR else '',
         'loaded': model is not None,
         'warmup': warmup['state'],
         'warmup_secs': warmup['secs'],
