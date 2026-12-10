@@ -1497,5 +1497,10 @@ async def delete_voice(vid: str):
 
 
 if __name__ == '__main__':
+    # Load the saved switch before deciding the bind host. The FastAPI startup
+    # event fires only after the socket is already open — too late to pick
+    # 0.0.0.0 vs 127.0.0.1 — so this must happen here, with every name in the
+    # module already defined (settings_path included).
+    load_service_cfg()
     host = '0.0.0.0' if service_cfg.get('tts_enabled') else '127.0.0.1'
     uvicorn.run(app, host=host, port=PORT, log_level='info')
