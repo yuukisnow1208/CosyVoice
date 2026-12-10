@@ -33,6 +33,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, 'third_party', 'Matcha-TTS'))
 
+# stdio self-defense: when stdout is a pipe (Electron spawn, CI) Python uses
+# the ANSI code page on Windows — GBK on zh-CN — and any emoji print (the OV
+# engine logs ✅/⌛) raises UnicodeEncodeError before inference even starts.
+# Reconfigure to utf-8 with errors=replace so a glyph can never kill the
+# server, whatever code page the parent process uses.
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, 'reconfigure'):
+        try:
+            _stream.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:
+            pass
+
 from cosyvoice.cli.cosyvoice import AutoModel  # noqa: E402
 import engine as eng  # noqa: E402  # the torch/OpenVINO facade
 
