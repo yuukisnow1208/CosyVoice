@@ -1486,21 +1486,26 @@ async def update_voice(vid: str, body: dict):
 
 
 @app.delete('/api/voices/{vid}')
-async def delete_voice(vid: str):
+async def delete_voice(vid: str, purge: bool = False):
     """Remove a voice from the library.
 
     Cloned voices are the user's own data, so they are deleted outright.
-    Presets ship with the installer: deleting those files would be
-    unrecoverable (and break the next upgrade), so they are hidden instead and
-    can be restored from 声音广场.
+    Presets ship with the installer: the default (`purge=false`) just hides
+    them (files stay, restorable from 声音广场). `purge=true` really deletes
+    the preset directory from disk — the user asked for that to be possible;
+    a later reinstall brings the shipped files back either way.
     """
     v = find_voice(vid)
     favs = load_favorites()
     favs.pop(vid, None)
     save_favorites(favs)
-    if v['source'] == 'user':
+    if v['source'] == 'user' or purge:
         shutil.rmtree(v['dir'], ignore_errors=True)
-        return {'deleted': vid, 'hidden': False}
+        # a purged preset must not stay on the hidden list, or a reinstall
+        # would restore the files while the registry still filters them out
+        if vid in load_hidden():
+            save_hidden([i for i in load_hidden() if i != vid])
+        return {'deleted': vid, 'hidden': False, 'purged': v['source'] != 'user'}
     hidden = load_hidden()
     if vid not in hidden:
         hidden.append(vid)
