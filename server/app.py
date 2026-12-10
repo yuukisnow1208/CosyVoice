@@ -136,9 +136,12 @@ last_used = time.time()
 resident = 'cuda'
 
 # --- service config (API exposure for other apps / LAN / public)
+# One switch rules exposure: tts_enabled=True binds 0.0.0.0 (needs app restart,
+# binding happens at process start), False binds 127.0.0.1. The per-request
+# guard below additionally rejects non-local callers while disabled, so turning
+# it off takes effect immediately even before a restart.
 service_cfg = {
-    'tts_enabled': True,
-    'listen': 'local',            # local | lan (requires backend restart)
+    'tts_enabled': False,
     'api_key': '',
     'auth_enabled': False,
     'default_voice_id': '',
@@ -154,8 +157,12 @@ def load_service_cfg() -> None:
     try:
         with open(settings_path(), encoding='utf-8') as f:
             s = json.load(f)
-        service_cfg['tts_enabled'] = bool(s.get('tts_enabled', True))
-        service_cfg['listen'] = s.get('listen', 'local')
+        # migrate pre-0.3.45 configs: the old `listen` switch folded into
+        # tts_enabled (open to LAN meant listen=lan AND tts_enabled on)
+        if 'listen' in s:
+            service_cfg['tts_enabled'] = bool(s.get('tts_enabled', False)) and s['listen'] == 'lan'
+        else:
+            service_cfg['tts_enabled'] = bool(s.get('tts_enabled', False))
         service_cfg['api_key'] = s.get('api_key', '')
         service_cfg['auth_enabled'] = bool(s.get('auth_enabled', False))
         service_cfg['default_voice_id'] = s.get('default_voice_id', '')
@@ -179,9 +186,10 @@ def save_service_cfg() -> None:
             existing = json.load(f)
     except Exception:  # noqa: BLE001
         existing = {}
+    existing.pop('listen', None)  # retired key: keep migrating only once
     existing.update({
         'tts_enabled': service_cfg['tts_enabled'],
-        'listen': service_cfg['listen'], 'api_key': service_cfg['api_key'],
+        'api_key': service_cfg['api_key'],
         'auth_enabled': service_cfg['auth_enabled'],
         'default_voice_id': service_cfg['default_voice_id'],
         'port': service_cfg['port'],
@@ -250,13 +258,13 @@ def get_service():
     ip = lan_ip()
     return {
         'tts_enabled': service_cfg['tts_enabled'],
-        'listen': service_cfg['listen'],
+        'listen': 'lan' if service_cfg['tts_enabled'] else 'local',
         'port': PORT,
         'configured_port': service_cfg['port'],
         'restart_required': None,
         'urls': {
             'local': 'http://127.0.0.1:{}'.format(PORT),
-            'lan': 'http://{}:{}'.format(ip, PORT) if service_cfg['listen'] == 'lan' else None,
+            'lan': 'http://{}:{}'.format(ip, PORT) if service_cfg['tts_enabled'] else None,
             'lan_ip': ip,
         },
         'auth_enabled': service_cfg['auth_enabled'],
@@ -270,13 +278,17 @@ def get_service():
 async def set_service(body: dict):
     restart = False
     if 'tts_enabled' in body:
-        service_cfg['tts_enabled'] = bool(body['tts_enabled'])
-    if 'listen' in body:
+        val = bool(body['tts_enabled'])
+        if val != service_cfg['tts_enabled']:
+            restart = True  # binding address changes only on process start
+            service_cfg['tts_enabled'] = val
+    if 'listen' in body:  # legacy clients; fold into tts_enabled
         if body['listen'] not in ('local', 'lan'):
             raise HTTPException(400, 'listen must be local | lan')
-        if body['listen'] != service_cfg['listen']:
+        val = body['listen'] == 'lan'
+        if val != service_cfg['tts_enabled']:
             restart = True
-        service_cfg['listen'] = body['listen']
+            service_cfg['tts_enabled'] = val
     if 'api_key' in body:
         service_cfg['api_key'] = str(body['api_key'] or '').strip()
     if 'auth_enabled' in body:
@@ -1485,5 +1497,5 @@ async def delete_voice(vid: str):
 
 
 if __name__ == '__main__':
-    host = '0.0.0.0' if service_cfg.get('listen') == 'lan' else '127.0.0.1'
+    host = '0.0.0.0' if service_cfg.get('tts_enabled') else '127.0.0.1'
     uvicorn.run(app, host=host, port=PORT, log_level='info')
