@@ -34,6 +34,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, 'third_party', 'Matcha-TTS'))
 
 from cosyvoice.cli.cosyvoice import AutoModel  # noqa: E402
+import engine as eng  # noqa: E402  # the torch/OpenVINO facade
 
 MODEL_DIR_NAMES = ('Fun-CosyVoice3-0.5B-2512', 'Fun-CosyVoice3-0.5B')
 
@@ -113,6 +114,9 @@ async def _model_unavailable(_req: Request, exc: ModelUnavailable):
 
 
 model: AutoModel = None
+# The facade owns the model reference; `model` stays as a shorthand because the
+# rest of this file (and the ws loop) reads model.sample_rate and friends.
+engine = eng.Engine('torch')
 infer_lock = asyncio.Lock()  # the model is single-tenant
 LAZY = os.environ.get('COSYVOICE_LAZY', '0') == '1'
 current_model_id = 'llm.rl.pt'
@@ -402,6 +406,10 @@ def resolve_device(pref: str) -> torch.device:
 def apply_device(pref: str) -> str:
     """Move model modules to the resolved device. Returns active type."""
     global device_pref, resident
+    if engine.is_ov:
+        # OpenVINO devices are chosen at graph-compile time; there is nothing to
+        # move. Report the active one so the UI does not show a stale CUDA label.
+        return 'ov'
     if pref == 'cuda':
         pref = 'cuda:0'
     resolve_device(pref)  # raises nothing, falls back; validate explicitly below
@@ -426,10 +434,14 @@ def settings_path() -> str:
 
 
 auto_load = True
+# Measured on an RTX 4070: fp16 autocast is 7% *slower* than fp32 here, because a
+# 0.5B model is launch-bound rather than math-bound. Kept as an opt-in for cards
+# where the trade-off may differ, but off by default.
+torch_fp16 = False
 
 
 def load_settings() -> None:
-    global keep_mode, device_pref, auto_load
+    global keep_mode, device_pref, auto_load, torch_fp16
     try:
         with open(settings_path(), encoding='utf-8') as f:
             s = json.load(f)
@@ -437,6 +449,9 @@ def load_settings() -> None:
             keep_mode = s['keep_mode']
         if s.get('device') in ('auto', 'cuda', 'cpu'):
             device_pref = s['device']
+        if s.get('engine') in eng.ENGINE_KINDS:
+            engine.kind = s['engine']
+        torch_fp16 = bool(s.get('torch_fp16', False))
         auto_load = bool(s.get('auto_load', True))
     except Exception:  # noqa: BLE001
         pass
@@ -451,6 +466,8 @@ def save_settings() -> None:
         existing = {}
     existing['keep_mode'] = keep_mode
     existing['device'] = device_pref
+    existing['engine'] = engine.kind
+    existing['torch_fp16'] = torch_fp16
     existing['auto_load'] = auto_load
     with open(settings_path(), 'w', encoding='utf-8') as f:
         json.dump(existing, f)
@@ -477,7 +494,7 @@ def offload_model() -> None:
 def load_model_to_gpu() -> None:
     """Restore weights onto the resolved active device."""
     global resident
-    if model is None:
+    if model is None or engine.is_ov:
         return
     dev = resolve_device(device_pref)
     m = model.model
@@ -553,6 +570,8 @@ def _load_state(path: str) -> dict:
 def apply_model(mid: str) -> str:
     """Rebuild the llm module and load the given weights. Returns label."""
     global current_model_id
+    if engine.is_ov:
+        raise HTTPException(409, 'OpenVINO 引擎使用转换后的固定权重，不能热切换 llm 权重')
     if not MODEL_DIR:
         raise ModelUnavailable(MODEL_ERROR or '模型尚未下载')
     path = os.path.join(MODEL_DIR, mid)
@@ -679,19 +698,37 @@ def resolve_voice(vid: str) -> dict:
 
 def build_model() -> None:
     """Construct modules and load weights (blocking, call under infer_lock)."""
-    global model, current_model_id
+    global model, current_model_id, resident
     if model is not None:
+        return
+    if engine.is_ov:
+        ov_dir = eng.ov_model_dir(MODEL_DIR)
+        if not ov_dir:
+            raise ModelUnavailable(
+                'OpenVINO 模型尚未下载（约 2.7 GB）。请先在设置里下载，'
+                '或把推理引擎切回 PyTorch。')
+        t0 = time.time()
+        engine.load_ov(ov_dir, engine.kind)
+        model = engine.model
+        current_model_id = 'openvino-fp16'
+        resident = 'ov'
+        install_param_hooks()
+        print('ov model ready in {:.0f}s ({} / {})'.format(
+            time.time() - t0, engine.kind, engine.device), flush=True)
         return
     if not MODEL_DIR:
         raise ModelUnavailable(MODEL_ERROR or '模型尚未下载')
     t0 = time.time()
-    model = AutoModel(model_dir=MODEL_DIR)
+    # load_torch moves the modules to the resolved device before we touch weights
+    engine.load_torch(MODEL_DIR, device_pref, resolve_device, fp16=torch_fp16)
+    model = engine.model
     rl = os.path.join(MODEL_DIR, 'llm.rl.pt')
     if os.path.isfile(rl):
         model.model.llm.load_state_dict(
             torch.load(rl, map_location=model.model.device, weights_only=True), strict=True)
         model.model.llm.to(model.model.device).eval()
     current_model_id = 'llm.rl.pt'
+    resident = model.model.device.type
     install_param_hooks()
     print('model ready in {:.0f}s (rl={})'.format(time.time() - t0, os.path.isfile(rl)), flush=True)
     # restore last selected model if it differs from the default RL weights
@@ -703,12 +740,48 @@ def build_model() -> None:
             print('restored model:', saved, flush=True)
     except Exception as e:  # noqa: BLE001
         print('model restore skipped:', e, flush=True)
-    if resolve_device(device_pref).type != 'cuda':
-        apply_device(device_pref)
-        print('[device] restored to', device_pref, flush=True)
+    # load_torch already honoured device_pref, so no second move is needed here.
 
 
 build_lock = threading.Lock()
+
+
+def _drop_model() -> None:
+    """Release the loaded weights so the next build starts from a clean slate."""
+    global model, resident
+    old = engine.model
+    engine.model = None
+    model = None
+    resident = 'none'
+    del old
+    import gc
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def switch_engine(kind: str) -> str:
+    """Drop the loaded model and rebuild it on another engine.
+
+    Both paths hold 1–3 GB of weights, so the outgoing one has to go before the
+    incoming one arrives — otherwise a 16 GB box starts swapping mid-switch.
+    """
+    if kind not in eng.ENGINE_KINDS:
+        raise HTTPException(400, 'unknown engine: {}'.format(kind))
+    if kind == engine.kind and model is not None:
+        return kind
+    _drop_model()
+    engine.kind = kind
+    save_settings()
+    build_model()
+    return kind
+
+
+def reload_engine() -> str:
+    """Rebuild on the same engine (used when a load-time flag changes)."""
+    _drop_model()
+    build_model()
+    return engine.kind
 
 
 def get_model():
@@ -723,9 +796,11 @@ def get_model():
 
 async def warm_model() -> None:
     """Load the model in the background so the port is usable immediately."""
-    if not MODEL_DIR:
+    ready_on_disk = (eng.ov_model_dir(MODEL_DIR) if engine.is_ov else MODEL_DIR)
+    if not ready_on_disk:
         warmup['state'] = 'missing'
-        warmup['error'] = MODEL_ERROR or '模型尚未下载'
+        warmup['error'] = (MODEL_ERROR or '模型尚未下载') if not engine.is_ov else \
+            'OpenVINO 模型尚未下载（约 2.7 GB）'
         return
     warmup['state'] = 'loading'
     warmup['t0'] = time.time()
@@ -831,6 +906,8 @@ def system_info():
         'onnxruntime': ort_ver,
         'gpus': gpus,
         'torch_alloc_gb': torch_alloc_gb,
+        'ov_devices': eng.ov_devices(),
+        **engine.describe(),
     }
 
 
@@ -847,17 +924,20 @@ def health():
         # which drop is on disk: the llm filenames are identical across versions
         'model_version': os.path.basename(MODEL_DIR) if MODEL_DIR else None,
         'model_dir': MODEL_DIR,
-        'model_missing': not MODEL_DIR,
-        'model_error': MODEL_ERROR if not MODEL_DIR else '',
+        'model_missing': not (eng.ov_model_dir(MODEL_DIR) if engine.is_ov else MODEL_DIR),
+        'model_error': '' if (eng.ov_model_dir(MODEL_DIR) if engine.is_ov else MODEL_DIR) else (
+            MODEL_ERROR or ('OpenVINO 模型尚未下载' if engine.is_ov else '')),
         'loaded': model is not None,
         'warmup': warmup['state'],
         'warmup_secs': warmup['secs'],
         'warmup_error': warmup['error'],
-        'device': resolve_device(device_pref).type,
-        'device_label': device_backend_label() if resolve_device(device_pref).type == 'cuda' else 'CPU',
+        'device': engine.device if engine.is_ov else resolve_device(device_pref).type,
+        'device_label': (engine.describe()['engine_label'] if engine.is_ov
+                         else (device_backend_label() if resolve_device(device_pref).type == 'cuda' else 'CPU')),
         'sample_rate': model.sample_rate if model else None,
         'resident': resident,
         'keep_mode': keep_mode,
+        **engine.describe(),
     }
 
 
@@ -868,10 +948,17 @@ def get_settings():
         'idle_minutes': IDLE_UNLOAD_SEC // 60,
         'resident': resident,
         'device': device_pref,
-        'active_device': resolve_device(device_pref).type,
+        'active_device': engine.device if engine.is_ov else resolve_device(device_pref).type,
         'devices': available_devices(),
         'auto_load': auto_load,
         'model_loaded': model is not None,
+        # engine selection: what is running, and what this box can actually run
+        'engine': engine.kind,
+        'engines': eng.engine_options(MODEL_DIR),
+        'ov_devices': eng.ov_devices(),
+        'ov_model_dir': eng.ov_model_dir(MODEL_DIR),
+        'torch_fp16': torch_fp16,
+        **engine.describe(),
     }
 
 
@@ -883,7 +970,21 @@ async def set_settings(body: dict):
         save_settings()
     mode = body.get('keep_mode')
     device = body.get('device')
+    wanted_engine = body.get('engine')
     async with infer_lock:
+        if wanted_engine is not None:
+            if wanted_engine not in eng.ENGINE_KINDS:
+                raise HTTPException(400, 'engine must be one of {}'.format(
+                    ' | '.join(eng.ENGINE_KINDS)))
+            await asyncio.get_running_loop().run_in_executor(None, switch_engine, wanted_engine)
+        if 'torch_fp16' in body:
+            global torch_fp16
+            new_fp16 = bool(body['torch_fp16'])
+            if new_fp16 != torch_fp16:
+                torch_fp16 = new_fp16
+                save_settings()
+                if engine.kind == 'torch':
+                    await asyncio.get_running_loop().run_in_executor(None, reload_engine)
         if mode is not None:
             if mode not in ('always', 'idle', 'on_use'):
                 raise HTTPException(400, 'keep_mode must be always | idle | on_use')
@@ -907,11 +1008,14 @@ async def set_settings(body: dict):
                         device, torch.cuda.device_count() if torch.cuda.is_available() else 0))
             await asyncio.get_running_loop().run_in_executor(None, apply_device, device)
     return {'keep_mode': keep_mode, 'resident': resident, 'device': device_pref,
-            'active_device': resolve_device(device_pref).type}
+            'active_device': engine.device if engine.is_ov else resolve_device(device_pref).type,
+            **engine.describe()}
 
 
 @app.get('/api/models')
 def models():
+    if engine.is_ov:
+        return {'current': current_model_id, 'models': [], 'fixed': True}
     return {'current': current_model_id, 'models': list_llm_files()}
 
 
@@ -920,6 +1024,13 @@ async def switch_model(body: dict):
     mid = body.get('id')
     if not mid:
         raise HTTPException(400, 'id required')
+    if engine.is_ov:
+        # The IR graphs are baked from one weight set; there is no second .pt to
+        # hot-swap into them. Switching weights means reconverting, not reloading.
+        raise HTTPException(409, {
+            'code': 'engine_fixed_weights',
+            'message': 'OpenVINO 引擎使用转换后的固定权重，不能热切换 llm.pt / llm.rl.pt',
+        })
 
     def run():
         return apply_model(mid)
@@ -997,30 +1108,14 @@ current_params = {
 
 
 def install_param_hooks() -> None:
-    """Inject runtime params into llm inference kwargs and flow decoder steps."""
-    llm = model.model.llm
-    if not getattr(llm, '_studio_hooked', False):
-        _orig = llm.inference
+    """Sync the runtime params into the active engine.
 
-        def _inference(*a, **kw):
-            kw.setdefault('sampling', current_params['top_k'])
-            kw.setdefault('max_token_text_ratio', current_params['max_ratio'])
-            kw.setdefault('min_token_text_ratio', current_params['min_ratio'])
-            return _orig(*a, **kw)
-
-        llm.inference = _inference
-        llm._studio_hooked = True
-    flow = model.model.flow
-    dec = flow.decoder
-    if not getattr(dec, '_studio_hooked', False):
-        _orig_fwd = dec.forward
-
-        def _forward(*a, **kw):
-            kw['n_timesteps'] = current_params['flow_steps']
-            return _orig_fwd(*a, **kw)
-
-        dec.forward = _forward
-        dec._studio_hooked = True
+    The hooks themselves are installed by the engine at load time, because the
+    two backends expose different internals (torch: flow.decoder.forward,
+    OpenVINO: the flow object's n_timesteps field). This function only pushes
+    values, and is safe to call repeatedly.
+    """
+    engine.set_params(**current_params)
 
 
 def build_gen(text: str, v: dict, p: dict):
@@ -1033,19 +1128,17 @@ def build_gen(text: str, v: dict, p: dict):
     if len(text) > MAX_TEXT_LEN:
         raise HTTPException(400, 'text too long (max {} chars)'.format(MAX_TEXT_LEN))
     prompt_wav = os.path.join(v['dir'], 'prompt.wav')
-    torch.manual_seed(p.get('seed', 0))
+    # The engine stores the flow step count on the object itself, so a plain
+    # dict write would not reach it — push the request params through the facade.
+    engine.set_params(**current_params)
+    if engine.supports_seed:
+        torch.manual_seed(p.get('seed', 0))
     prompt_text = '{}{}{}'.format(SYS_PROMPT, EOP, v.get('prompt_text', ''))
     text_frontend = bool(p.get('text_frontend', True))
+    instruct = '{} {}{}'.format(SYS_PROMPT, p['instruct'], EOP) if p.get('instruct') else ''
     for sent in split_sentences(text, p.get('sent_min_len', 18)):
-        if p.get('instruct'):
-            full = '{} {}{}'.format(SYS_PROMPT, p['instruct'], EOP)
-            gen = model.inference_instruct2(sent, full, prompt_wav, stream=False,
-                                            speed=p.get('speed', 1.0), text_frontend=text_frontend)
-        else:
-            gen = model.inference_zero_shot(sent, prompt_text, prompt_wav, stream=False,
-                                            speed=p.get('speed', 1.0), text_frontend=text_frontend)
-        for out in gen:
-            yield out['tts_speech']
+        yield from engine.synth(sent, prompt_text, prompt_wav, instruct=instruct,
+                                speed=p.get('speed', 1.0), text_frontend=text_frontend)
 
 
 def to_pcm16(t: torch.Tensor) -> bytes:
