@@ -19,17 +19,17 @@ from pathlib import Path
 ENGINE_KINDS = {
     'torch': {
         'label': 'PyTorch',
-        'hint': 'NVIDIA 显卡直跑，速度最快；打游戏时会和游戏抢显存',
+        'hint': '有独显时用显卡加速最快；打游戏时会和游戏抢显存',
         'devices': [],
     },
     'ov-igpu': {
         'label': 'OpenVINO · 核显',
-        'hint': '核显推理，独显完全让给游戏；实测约为 CUDA 的 1/5 速度',
+        'hint': '核显推理，独显完全让给游戏；速度约为独显的 1/5',
         'devices': ['GPU'],
     },
     'ov-npu': {
         'label': 'OpenVINO · NPU + 核显',
-        'hint': 'NPU 跑语言模型、核显跑声码器；实测约为 CUDA 的 1/4.5 速度',
+        'hint': 'NPU 跑语言模型、核显跑声码器；速度约为独显的 1/4.5',
         'devices': ['NPU', 'GPU'],
     },
     'ov-cpu': {
@@ -317,6 +317,14 @@ class Engine:
         }
 
 
+def _torch_cuda_ok() -> bool:
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def engine_options(model_dir: str = '') -> list:
     """What the settings page should offer, with real availability."""
     opts = []
@@ -325,10 +333,23 @@ def engine_options(model_dir: str = '') -> list:
     ov_dir = ov_model_dir(model_dir)
     has_igpu = 'GPU.0' in devs or 'GPU' in devs
     has_npu = 'NPU' in devs
+    # Hints must match the user's actual hardware: "fastest on a discrete GPU"
+    # is wrong copy on a CPU-only box, and "1/5 of CUDA" is meaningless without
+    # an NVIDIA card. ENGINE_KINDS hints stay as fallback for odd states.
+    cuda = _torch_cuda_ok()
+    hints = {
+        'torch': '用独立显卡加速，速度最快；打游戏时会和游戏抢显存' if cuda
+                 else '当前没有可用独显，走 CPU 推理；想更快可换 OpenVINO · CPU',
+        'ov-igpu': '核显推理，独显完全让给游戏；速度约为独显的 1/5' if cuda
+                   else '核显推理，不需要独立显卡；速度介于独显与纯 CPU 之间',
+        'ov-npu': 'NPU 跑语言模型、核显跑声码器；速度约为独显的 1/4.5' if cuda
+                  else 'NPU 跑语言模型、核显跑声码器，完全不占独立显卡',
+    }
     for kind, meta in ENGINE_KINDS.items():
         if kind == 'torch':
             opts.append({
-                'id': kind, 'label': meta['label'], 'hint': meta['hint'],
+                'id': kind, 'label': meta['label'],
+                'hint': hints.get(kind, meta['hint']),
                 'available': True, 'reason': '',
             })
             continue
@@ -342,7 +363,8 @@ def engine_options(model_dir: str = '') -> list:
         elif kind == 'ov-igpu' and not has_igpu:
             reason = '未检测到 Intel 核显'
         opts.append({
-            'id': kind, 'label': meta['label'], 'hint': meta['hint'],
+            'id': kind, 'label': meta['label'],
+            'hint': hints.get(kind, meta['hint']),
             'available': not reason, 'reason': reason,
         })
     return opts
