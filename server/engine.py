@@ -11,6 +11,7 @@ Everything the server needs to know about the active path goes through here, so
 app.py never has to ask "which backend am I on" before touching the model.
 """
 import os
+import re
 import time
 from pathlib import Path
 
@@ -231,9 +232,18 @@ class Engine:
 
     def _ov_device_plan(self, kind: str):
         """Pick the LLM device and the flow/vocoder device for a given engine id."""
-        have = {d['id'] for d in ov_devices()}
-        # GPU.0 is the Intel iGPU; OpenVINO's GPU plugin cannot drive an NVIDIA card.
-        igpu = 'GPU.0' if 'GPU.0' in have else ('GPU' if 'GPU' in have else 'CPU')
+        devs = ov_devices()
+        have = {d['id'] for d in devs}
+        # GPU.0 is *usually* the Intel iGPU, but remote-play tools register
+        # virtual display adapters that OpenVINO's GPU plugin also enumerates
+        # (and that cannot run inference). Skip any device whose reported name
+        # looks virtual before falling back to index order.
+        gpu_ids = sorted([d['id'] for d in devs if d['id'].startswith('GPU')],
+                         key=lambda x: int(x.split('.')[1]) if '.' in x else 0)
+        virtual_re = re.compile(r'virtual|indirect|parsec|sunshine|gameviewer|todesk|duet|spacedesk|idd', re.I)
+        real = [g for g in gpu_ids
+                if not virtual_re.search(devs[[d['id'] for d in devs].index(g)].get('name') or '')]
+        igpu = (real or gpu_ids or ['CPU'])[0]
         if kind == 'ov-npu' and 'NPU' in have:
             return 'NPU', igpu
         if kind == 'ov-cpu':
