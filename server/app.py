@@ -438,10 +438,13 @@ auto_load = True
 # 0.5B model is launch-bound rather than math-bound. Kept as an opt-in for cards
 # where the trade-off may differ, but off by default.
 torch_fp16 = False
+# False until the user actually picks an engine; lets startup choose a sane
+# default instead of freezing on whatever the last build happened to prefer.
+engine_explicit = False
 
 
 def load_settings() -> None:
-    global keep_mode, device_pref, auto_load, torch_fp16
+    global keep_mode, device_pref, auto_load, torch_fp16, engine_explicit
     try:
         with open(settings_path(), encoding='utf-8') as f:
             s = json.load(f)
@@ -451,6 +454,7 @@ def load_settings() -> None:
             device_pref = s['device']
         if s.get('engine') in eng.ENGINE_KINDS:
             engine.kind = s['engine']
+            engine_explicit = True
         torch_fp16 = bool(s.get('torch_fp16', False))
         auto_load = bool(s.get('auto_load', True))
     except Exception:  # noqa: BLE001
@@ -827,6 +831,14 @@ async def startup():
     load_service_cfg()
     if device_pref in ('cuda',) and torch.cuda.is_available():
         device_pref = 'cuda:0'
+    # Only an IR-only install needs OpenVINO as the default: the .pt path stays
+    # on torch, which measured the same speed on CPU and never emitted the
+    # stretched take the OV graphs occasionally produce. An explicit choice in
+    # settings.json always wins.
+    if (not engine_explicit and not torch.cuda.is_available()
+            and not MODEL_DIR and eng.ov_model_dir('')):
+        engine.kind = 'ov-cpu'
+        print('default engine: ov-cpu (no CUDA, no .pt weights, IR drop found)', flush=True)
     if LAZY:
         print('lazy mode: model will load on first use / explicit request', flush=True)
     else:

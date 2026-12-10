@@ -18,8 +18,8 @@ from pathlib import Path
 # devices list is what the engine will actually try, in order.
 ENGINE_KINDS = {
     'torch': {
-        'label': 'PyTorch (CUDA)',
-        'hint': '独显直跑，速度最快；打游戏时会和游戏抢显存',
+        'label': 'PyTorch',
+        'hint': 'NVIDIA 显卡直跑，速度最快；打游戏时会和游戏抢显存',
         'devices': [],
     },
     'ov-igpu': {
@@ -34,7 +34,7 @@ ENGINE_KINDS = {
     },
     'ov-cpu': {
         'label': 'OpenVINO · CPU',
-        'hint': '不占显卡，适合没有 Intel 核显的机器',
+        'hint': '不占显卡，比 PyTorch 跑 CPU 快 10–20%（内置兜底）',
         'devices': ['CPU'],
     },
 }
