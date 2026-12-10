@@ -252,8 +252,11 @@ OPEN_PATHS = ('/api/health', '/api/service')
 @app.middleware('http')
 async def auth_middleware(request, call_next):
     if service_cfg['auth_enabled'] and service_cfg['api_key']:
+        client = getattr(request.client, 'host', '') if request.client else ''
+        loopback = client in ('127.0.0.1', '::1')
         path = request.url.path
-        if path.startswith('/api') and not any(path.startswith(p) for p in OPEN_PATHS):
+        if path.startswith('/api') and not loopback \
+                and not any(path.startswith(p) for p in OPEN_PATHS):
             auth = request.headers.get('authorization', '')
             token = request.query_params.get('token', '')
             key = service_cfg['api_key']
