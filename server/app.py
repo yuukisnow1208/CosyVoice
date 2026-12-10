@@ -8,6 +8,7 @@ FastAPI service wrapping the CosyVoice3 AutoModel (RL weights):
   WS   /api/ws                  streaming synthesis -> pcm16 chunks + events
   POST /api/clone               upload prompt wav + text -> new user voice
   POST /api/voices/{id}         update user voice meta (rename / tags / favorite)
+  POST /api/decode              transcode an exotic upload (wma…) -> mono wav
 
 Run:  python server/app.py  (from repo root, inside the project venv)
 """
@@ -17,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -1410,6 +1412,43 @@ def decode_audio(path: str):
                 os.remove(out)
     raise HTTPException(400, 'cannot decode audio file: wav/mp3/flac always work, '
                              'webm/opus needs ffmpeg on PATH (or COSYVOICE_FFMPEG)')
+
+
+@app.post('/api/decode')
+async def decode_endpoint(file: UploadFile = File(...)):
+    """Transcode an upload the browser cannot decode (wma/wmv containers…)
+
+    into a mono 16-bit wav at the model rate. Same decode chain as /api/clone
+    (torchaudio → soundfile → ffmpeg); exotic containers work only when an
+    ffmpeg is on PATH (or COSYVOICE_FFMPEG). The Studio front-end falls back
+    here when AudioContext.decodeAudioData rejects the file.
+    """
+    import io
+
+    import soundfile as sf
+    from fastapi.responses import Response
+
+    suffix = os.path.splitext(file.filename or '')[1] or '.audio'
+    fd, tmp = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    try:
+        with open(tmp, 'wb') as f:
+            shutil.copyfileobj(file.file, f)
+        speech, sr, _decoder = decode_audio(tmp)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        raise HTTPException(400, 'cannot decode audio file')
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    if speech.shape[0] > 1:
+        speech = speech.mean(dim=0, keepdim=True)
+    if sr != model.sample_rate:
+        speech = torchaudio.functional.resample(speech, sr, model.sample_rate)
+    buf = io.BytesIO()
+    sf.write(buf, speech.squeeze(0).numpy(), model.sample_rate, format='WAV', subtype='PCM_16')
+    return Response(content=buf.getvalue(), media_type='audio/wav')
 
 
 @app.post('/api/clone')
