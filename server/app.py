@@ -35,23 +35,37 @@ sys.path.insert(0, os.path.join(ROOT, 'third_party', 'Matcha-TTS'))
 
 from cosyvoice.cli.cosyvoice import AutoModel  # noqa: E402
 
+MODEL_DIR_NAMES = ('Fun-CosyVoice3-0.5B-2512', 'Fun-CosyVoice3-0.5B')
+
+
 def find_model_dir() -> str:
-    """Locate the CV3 model directory (models stay external to the app bundle)."""
-    cands = [
-        os.environ.get('COSYVOICE_MODEL_DIR'),
-        os.path.join(ROOT, 'pretrained_models', 'Fun-CosyVoice3-0.5B'),
-        'E:/CosyVoice3/CosyVoice/pretrained_models/Fun-CosyVoice3-0.5B',
-        os.path.join(os.environ.get('LOCALAPPDATA', ''), 'CosyVoiceStudio', 'models', 'Fun-CosyVoice3-0.5B'),
+    """Locate the CV3 model directory (models stay external to the app bundle).
+
+    The 2512 refresh ships the same cosyvoice3.yaml and the same llm tensor
+    layout as the original drop, so it can simply win when both are present.
+    The old folder is left untouched, which makes going back a rename (or a
+    COSYVOICE_MODEL_DIR override) rather than a re-download.
+    """
+    env = os.environ.get('COSYVOICE_MODEL_DIR')
+    if env and os.path.isfile(os.path.join(env, 'cosyvoice3.yaml')):
+        return env
+    roots = [
+        os.path.join(ROOT, 'pretrained_models'),
+        'E:/CosyVoice3/CosyVoice/pretrained_models',
+        os.path.join(os.environ.get('LOCALAPPDATA', ''), 'CosyVoiceStudio', 'models'),
     ]
-    for c in cands:
-        if c and os.path.isfile(os.path.join(c, 'cosyvoice3.yaml')):
-            return c
+    for name in MODEL_DIR_NAMES:
+        for root in roots:
+            cand = os.path.join(root, name) if root else ''
+            if cand and os.path.isfile(os.path.join(cand, 'cosyvoice3.yaml')):
+                return cand
     raise RuntimeError(
         '未找到 CosyVoice3 模型目录（需包含 cosyvoice3.yaml）。'
-        '可选位置：安装目录 resources/backend/pretrained_models/Fun-CosyVoice3-0.5B、'
-        'E:/CosyVoice3/CosyVoice/pretrained_models/Fun-CosyVoice3-0.5B、'
-        '或 %%LOCALAPPDATA%%/CosyVoiceStudio/models/Fun-CosyVoice3-0.5B，'
-        '也可用环境变量 COSYVOICE_MODEL_DIR 指定。')
+        '可选位置：安装目录 resources/backend/pretrained_models/、'
+        'E:/CosyVoice3/CosyVoice/pretrained_models/、'
+        '或 %%LOCALAPPDATA%%/CosyVoiceStudio/models/ 下的 '
+        + ' 或 '.join(MODEL_DIR_NAMES)
+        + '，也可用环境变量 COSYVOICE_MODEL_DIR 指定。')
 
 
 MODEL_DIR = find_model_dir()
@@ -793,6 +807,9 @@ def health():
     return {
         'status': 'ok',
         'model': current_model_id if model is not None else 'not_loaded',
+        # which drop is on disk: the llm filenames are identical across versions
+        'model_version': os.path.basename(MODEL_DIR),
+        'model_dir': MODEL_DIR,
         'loaded': model is not None,
         'warmup': warmup['state'],
         'warmup_secs': warmup['secs'],
