@@ -301,9 +301,40 @@ class Engine:
             self.model.model.flow.n_timesteps = self.params['flow_steps']
 
     # -- inference --------------------------------------------------------
+    def _ov_infer_once(self, sent: str, prompt_text: str, prompt_wav: str,
+                       instruct: str, speed: float, text_frontend: bool) -> list:
+        """One full OV pass over a sentence, buffered to a list.
+
+        Buffering matters: the retry below must restart from a clean request,
+        and yielding straight from the generator could duplicate chunks if the
+        failure landed mid-sentence."""
+        if instruct:
+            gen = self.model.inference_instruct2(sent, instruct, prompt_wav, stream=False,
+                                                 speed=speed, text_frontend=text_frontend)
+        else:
+            gen = self.model.inference_zero_shot(sent, prompt_text, prompt_wav, stream=False,
+                                                 speed=speed, text_frontend=text_frontend)
+        return [out['tts_speech'] for out in gen]
+
     def synth(self, sent: str, prompt_text: str, prompt_wav: str, instruct: str = '',
               speed: float = 1.0, text_frontend: bool = True):
         """Yield speech tensors for one sentence, matching the torch API shape."""
+        if self.is_ov:
+            try:
+                outs = self._ov_infer_once(sent, prompt_text, prompt_wav, instruct, speed, text_frontend)
+            except RuntimeError as e:
+                # OpenVINO can fail a shape check once right after the prompt
+                # (reference audio) changes: the cached infer_request validates
+                # the new dynamic shape against stale state — "Check
+                # 'cmp::le(kernel, dim.get_length())' failed ... Convolution".
+                # A rerun with identical inputs succeeds, so retry exactly once
+                # before surfacing the error.
+                msg = str(e)
+                if not ('Check' in msg and 'failed at' in msg):
+                    raise
+                outs = self._ov_infer_once(sent, prompt_text, prompt_wav, instruct, speed, text_frontend)
+            yield from outs
+            return
         if instruct:
             gen = self.model.inference_instruct2(sent, instruct, prompt_wav, stream=False,
                                                  speed=speed, text_frontend=text_frontend)
