@@ -16,8 +16,10 @@
 
 import os
 import json
+import numpy as np
 import torch
 import torchaudio
+import soundfile as sf
 import logging
 logging.getLogger('matplotlib').setLevel(logging.WARNING)
 logging.basicConfig(level=logging.DEBUG,
@@ -39,6 +41,46 @@ def read_json_lists(list_file):
         with open(fn, 'r', encoding='utf8') as fin:
             results.update(json.load(fin))
     return results
+
+
+def _install_soundfile_io():
+    """torchaudio >= 2.9 removed its soundfile backend and routes every
+    load/save through torchcodec, which needs FFmpeg shared libraries the
+    ROCm WSL image does not ship. libsndfile is bundled with soundfile, so
+    patch the two IO entry points instead of touching any call site."""
+    if getattr(torchaudio, '_studio_soundfile_io', False):
+        return
+    try:
+        import torchcodec  # noqa: F401
+        return
+    except Exception:
+        pass
+
+    def _load(uri, frame_offset=0, num_frames=-1, normalize=True,
+              channels_first=True, format=None, backend=None, **kwargs):
+        frames = -1 if num_frames is None or int(num_frames) < 0 else int(num_frames)
+        data, sr = sf.read(uri, dtype='float32', always_2d=True,
+                           start=int(frame_offset or 0), frames=frames)
+        wav = torch.from_numpy(np.ascontiguousarray(data.T if channels_first else data))
+        return wav, sr
+
+    def _save(uri, src, sample_rate, channels_first=True, format=None,
+              encoding=None, bits_per_sample=None, buffer_size=4096,
+              backend=None, **kwargs):
+        arr = src.detach().cpu().numpy() if isinstance(src, torch.Tensor) else np.asarray(src)
+        if channels_first and arr.ndim == 2:
+            arr = arr.T
+        fmt = (format or '').upper() or None
+        if fmt is None and isinstance(uri, str) and uri.lower().endswith('.wav'):
+            fmt = 'WAV'
+        sf.write(uri, arr, int(sample_rate), format=fmt)
+
+    torchaudio.load = _load
+    torchaudio.save = _save
+    torchaudio._studio_soundfile_io = True
+
+
+_install_soundfile_io()
 
 
 def load_wav(wav, target_sr, min_sr=16000):

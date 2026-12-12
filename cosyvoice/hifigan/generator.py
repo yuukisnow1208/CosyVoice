@@ -43,6 +43,12 @@ This code is modified from https://github.com/jik876/hifi-gan
 """
 
 
+def _rocm_fft_on_cpu(t: torch.Tensor) -> bool:
+    # rocFFT on some Radeon iGPUs aborts with HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION.
+    # The FFT pair is small compared with HiFT, so keep it on CPU and the rest on GPU.
+    return t.device.type == 'cuda' and getattr(torch.version, 'hip', None) is not None
+
+
 class ResBlock(torch.nn.Module):
     """Residual block module in HiFiGAN/BigVGAN."""
     def __init__(
@@ -489,19 +495,42 @@ class HiFTGenerator(nn.Module):
             l.remove_weight_norm()
 
     def _stft(self, x):
+        n_fft = self.istft_params["n_fft"]
+        hop_len = self.istft_params["hop_len"]
+        if _rocm_fft_on_cpu(x):
+            spec = torch.stft(
+                x.detach().float().cpu(),
+                n_fft, hop_len, n_fft, window=self.stft_window.cpu(),
+                return_complex=True)
+            spec = torch.view_as_real(spec)
+            return (spec[..., 0].to(x.device, dtype=x.dtype),
+                    spec[..., 1].to(x.device, dtype=x.dtype))
         spec = torch.stft(
             x,
-            self.istft_params["n_fft"], self.istft_params["hop_len"], self.istft_params["n_fft"], window=self.stft_window.to(x.device),
+            n_fft, hop_len, n_fft, window=self.stft_window.to(x.device),
             return_complex=True)
         spec = torch.view_as_real(spec)  # [B, F, TT, 2]
         return spec[..., 0], spec[..., 1]
 
     def _istft(self, magnitude, phase):
         magnitude = torch.clip(magnitude, max=1e2)
+        n_fft = self.istft_params["n_fft"]
+        hop_len = self.istft_params["hop_len"]
+        if _rocm_fft_on_cpu(magnitude):
+            out_device = magnitude.device
+            out_dtype = magnitude.dtype
+            magnitude = magnitude.detach().float().cpu()
+            phase = phase.detach().float().cpu()
+            real = magnitude * torch.cos(phase)
+            img = magnitude * torch.sin(phase)
+            inverse_transform = torch.istft(
+                torch.complex(real, img), n_fft, hop_len, n_fft,
+                window=self.stft_window.cpu())
+            return inverse_transform.to(out_device, dtype=out_dtype)
         real = magnitude * torch.cos(phase)
         img = magnitude * torch.sin(phase)
-        inverse_transform = torch.istft(torch.complex(real, img), self.istft_params["n_fft"], self.istft_params["hop_len"],
-                                        self.istft_params["n_fft"], window=self.stft_window.to(magnitude.device))
+        inverse_transform = torch.istft(torch.complex(real, img), n_fft, hop_len,
+                                        n_fft, window=self.stft_window.to(magnitude.device))
         return inverse_transform
 
     def decode(self, x: torch.Tensor, s: torch.Tensor = torch.zeros(1, 1, 0)) -> torch.Tensor:

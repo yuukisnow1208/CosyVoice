@@ -349,12 +349,18 @@ async def set_service(body: dict):
 device_pref = 'auto'
 
 
+def cuda_supported() -> bool:
+    """True when GPU inference can actually run.
+
+    Only the CUDA/NVIDIA stack is supported. A ROCm (HIP) build of PyTorch
+    answers torch.cuda.is_available() too, but this product does not support
+    AMD/Intel GPU acceleration, so those machines fall back to CPU.
+    """
+    return torch.cuda.is_available() and not getattr(torch.version, 'hip', None)
+
+
 def device_backend_label() -> str:
-    if torch.cuda.is_available():
-        if getattr(torch.version, 'hip', None):
-            return 'ROCm'
-        return 'CUDA'
-    return 'CPU'
+    return 'CUDA' if cuda_supported() else 'CPU'
 
 
 def _gpu_driver() -> str:
@@ -411,34 +417,30 @@ def list_gpus() -> list:
 
 def available_devices() -> list:
     devs = [{'id': 'auto', 'label': '自动', 'available': True}]
-    backend = device_backend_label()
+    has_cuda = cuda_supported()
     for g in list_gpus():
         devs.append({
             'id': 'cuda:{}'.format(g['index']),
-            'label': '{} {} · {} GB'.format(backend, g['index'], g['vram_gb']) if torch.cuda.device_count() > 1
-                else '{} · {} GB'.format(backend, g['vram_gb']),
+            'label': 'CUDA · {} GB'.format(g['vram_gb']),
             'name': g['name'],
-            'available': True,
+            'available': has_cuda,
         })
-    if torch.cuda.is_available():
-        devs.append({'id': 'cuda:0', 'label': backend, 'available': True, 'hidden': True})
-    else:
-        devs.append({'id': 'cuda:0', 'label': backend, 'available': False, 'hidden': True})
+    devs.append({'id': 'cuda:0', 'label': 'CUDA', 'available': has_cuda, 'hidden': True})
     devs.append({'id': 'cpu', 'label': 'CPU', 'available': True})
     return [d for d in devs if not d.get('hidden')]
 
 
 def resolve_device(pref: str) -> torch.device:
     import re as _re
-    if pref == 'cpu':
+    if pref == 'cpu' or not cuda_supported():
         return torch.device('cpu')
     if pref in ('auto', 'cuda'):
-        return torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+        return torch.device('cuda')
     if _re.match(r'^cuda:\d+$', pref):
         idx = int(pref.split(':')[1])
         if idx < torch.cuda.device_count():
             return torch.device(pref)
-    return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    return torch.device('cuda')
 
 
 def apply_device(pref: str) -> str:
@@ -867,13 +869,15 @@ async def startup():
     global device_pref
     load_settings()
     load_service_cfg()
-    if device_pref in ('cuda',) and torch.cuda.is_available():
+    if not cuda_supported() and (device_pref == 'cuda' or device_pref.startswith('cuda:')):
+        device_pref = 'cpu'
+    elif device_pref == 'cuda':
         device_pref = 'cuda:0'
     # Only an IR-only install needs OpenVINO as the default: the .pt path stays
     # on torch, which measured the same speed on CPU and never emitted the
     # stretched take the OV graphs occasionally produce. An explicit choice in
     # settings.json always wins.
-    if (not engine_explicit and not torch.cuda.is_available()
+    if (not engine_explicit and not cuda_supported()
             and not MODEL_DIR and eng.ov_model_dir('')):
         engine.kind = 'ov-cpu'
         print('default engine: ov-cpu (no CUDA, no .pt weights, IR drop found)', flush=True)
@@ -951,7 +955,6 @@ def system_info():
         'python': _pl.python_version(),
         'pytorch': torch.__version__,
         'cuda_runtime': torch.version.cuda or '',
-        'rocm': getattr(torch.version, 'hip', None) or '',
         'driver': gpus[0]['driver'] if gpus else '',
         'onnxruntime': ort_ver,
         'gpus': gpus,
@@ -1053,9 +1056,8 @@ async def set_settings(body: dict):
                 raise HTTPException(400, 'device must be auto | cuda:N | cpu')
             if device.startswith('cuda:'):
                 idx = int(device.split(':')[1])
-                if not torch.cuda.is_available() or idx >= torch.cuda.device_count():
-                    raise HTTPException(400, '设备 {} 不存在（检测到 {} 张 GPU）'.format(
-                        device, torch.cuda.device_count() if torch.cuda.is_available() else 0))
+                if not cuda_supported() or idx >= torch.cuda.device_count():
+                    raise HTTPException(400, 'CUDA 设备不可用（GPU 加速仅支持 NVIDIA 显卡）')
             await asyncio.get_running_loop().run_in_executor(None, apply_device, device)
     return {'keep_mode': keep_mode, 'resident': resident, 'device': device_pref,
             'active_device': engine.device if engine.is_ov else resolve_device(device_pref).type,
