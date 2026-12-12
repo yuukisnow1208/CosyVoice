@@ -1101,7 +1101,8 @@ async def switch_model(body: dict):
 def voices():
     return [{'id': v['id'], 'name': v['name'], 'tags': v.get('tags', []), 'cat': v.get('cat', 'user'),
              'hue': v.get('hue', 24), 'art': v.get('art', 'bars'), 'duration': v.get('duration', 0),
-             'plays': v.get('plays', ''), 'favorite': bool(v.get('favorite')), 'source': v['source']}
+             'plays': v.get('plays', ''), 'favorite': bool(v.get('favorite')), 'source': v['source'],
+             'origin': v.get('origin')}
             for v in load_registry()]
 
 
@@ -1792,9 +1793,28 @@ async def vc_sync(source_id: str = Form(...), voice_id: str = Form(''),
 
 @app.post('/api/clone')
 async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name: str = Form(...),
-                tags: str = Form('')):
+                tags: str = Form(''), origin: str = Form('')):
     if not prompt_text.strip():
         raise HTTPException(400, 'prompt_text is required')
+    # provenance written by a .cvvoice import; validated before any file lands
+    origin_meta = None
+    if origin.strip():
+        if len(origin.encode('utf-8')) > 1024:
+            raise HTTPException(400, 'origin too large')
+        try:
+            parsed = json.loads(origin)
+        except ValueError:
+            raise HTTPException(400, 'origin must be JSON')
+        if not isinstance(parsed, dict):
+            raise HTTPException(400, 'origin must be a JSON object')
+        allowed = ('schema', 'imported_at', 'audio_sha256', 'author')
+        origin_meta = {k: parsed[k] for k in allowed
+                       if isinstance(parsed.get(k), (str, int, float)) and not isinstance(parsed.get(k), bool)}
+        for k in ('schema', 'audio_sha256', 'author'):
+            if k in origin_meta and len(str(origin_meta[k])) > 128:
+                raise HTTPException(400, 'origin field too long')
+        if not origin_meta:
+            raise HTTPException(400, 'origin has no known fields')
     vid = 'u_{}_{}'.format(int(time.time()), uuid.uuid4().hex[:6])
     vdir = os.path.join(user_voice_dir(), vid)
     os.makedirs(vdir, exist_ok=True)
@@ -1831,6 +1851,8 @@ async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name:
         'duration': round(speech.shape[1] / model.sample_rate, 2),
         'plays': '', 'favorite': False, 'created_at': int(time.time()),
     }
+    if origin_meta:
+        meta['origin'] = origin_meta
     with open(os.path.join(vdir, 'meta.json'), 'w', encoding='utf-8') as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
     return meta
