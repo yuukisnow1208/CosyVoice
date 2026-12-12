@@ -5,7 +5,9 @@ FastAPI service wrapping the CosyVoice3 AutoModel (RL weights):
   GET  /api/voices              preset + user voice registry
   GET  /api/voices/{id}/sample  audition wav for a voice
   POST /api/tts                 non-streaming synthesis -> wav bytes
-  WS   /api/ws                  streaming synthesis -> pcm16 chunks + events
+  POST /api/vc/source           upload a source clip for voice conversion
+  POST /api/vc                  short (<=30 s) voice conversion -> wav bytes
+  WS   /api/ws                  streaming synthesis / voice conversion -> pcm16 + events
   POST /api/clone               upload prompt wav + text -> new user voice
   POST /api/voices/{id}         update user voice meta (rename / tags / favorite)
   POST /api/decode              transcode an exotic upload (wma…) -> mono wav
@@ -49,6 +51,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from cosyvoice.cli.cosyvoice import AutoModel  # noqa: E402
 import engine as eng  # noqa: E402  # the torch/OpenVINO facade
+import vc_segment  # noqa: E402  # silence-aware long-source splitter
 
 MODEL_DIR_NAMES = ('Fun-CosyVoice3-0.5B-2512', 'Fun-CosyVoice3-0.5B')
 
@@ -109,6 +112,12 @@ PORT = int(os.environ.get('COSYVOICE_PORT', '51701'))
 SYS_PROMPT = 'You are a helpful assistant.'
 EOP = '<|endofprompt|>'
 MAX_TEXT_LEN = 500
+
+# Voice-conversion source cache. Sources are temporary (the output is what the
+# user keeps) and are refreshed/cleaned whenever a new one is uploaded.
+VC_SOURCE_TTL = 60 * 60
+VC_SOURCES: dict = {}
+VC_TMP_DIR = os.path.join(tempfile.gettempdir(), 'cosyvoice-studio-vc')
 
 app = FastAPI(title='CosyVoice Studio Server')
 app.add_middleware(
@@ -1183,7 +1192,7 @@ def build_gen(text: str, v: dict, p: dict):
 
 
 def to_pcm16(t: torch.Tensor) -> bytes:
-    x = t.numpy().flatten().clip(-1, 1)
+    x = t.detach().cpu().numpy().flatten().clip(-1, 1)
     return (x * 32767).astype(np.int16).tobytes()
 
 
@@ -1204,6 +1213,150 @@ def _parse_params(req: dict) -> dict:
         }
     except (TypeError, ValueError):
         raise HTTPException(400, 'invalid generation params')
+
+
+async def _ws_vc(ws: WebSocket, ws_ip: str, req: dict) -> None:
+    """Long/short VC over the existing WS transport.
+
+    ``stream`` here means segment-level progressive delivery: each converted
+    slice is sent as soon as it is ready. Model-internal streaming stays off
+    (see Engine.vc) because it deadlocks on Windows/CUDA.
+    """
+    if not vc_external_allowed(ws_ip):
+        await ws.send_json({'type': 'error', 'message': '对外合成接口已停用'})
+        return
+    try:
+        src = _vc_source(str(req.get('source_id', '')))
+        p = _parse_vc_params(req)
+    except HTTPException as e:
+        await ws.send_json({'type': 'error', 'message': str(e.detail)})
+        return
+    asked = req.get('voice_id', '')
+    vid = asked or service_cfg['default_voice_id']
+    try:
+        v = find_voice(vid) if vid else resolve_voice('')
+    except HTTPException:
+        if asked:
+            await ws.send_json({'type': 'error', 'message': 'voice not found'})
+            return
+        v = resolve_voice('')
+
+    prompt_wav = os.path.join(v['dir'], 'prompt.wav')
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    DONE = object()
+
+    def worker():
+        global last_used
+        entry = None
+        try:
+            last_used = time.time()
+            get_model()
+            ensure_resident()
+            entry = log_synth_start(ws_ip, v['name'], '语音转换 · {}'.format(src['name']))
+            current_params['flow_steps'] = p['flow_steps']
+            engine.set_params(flow_steps=p['flow_steps'])
+            if engine.supports_seed:
+                torch.manual_seed(p['seed'])
+
+            wave, sr = torchaudio.load(src['path'])
+            if wave.shape[0] > 1:
+                wave = wave.mean(dim=0, keepdim=True)
+            if sr != model.sample_rate:
+                wave = torchaudio.functional.resample(wave, sr, model.sample_rate)
+                sr = model.sample_rate
+            segments = src['segments']
+            total_segments = len(segments)
+            t_start = time.time()
+            total = 0
+            first_ms = None
+            pending = []
+            os.makedirs(VC_TMP_DIR, exist_ok=True)
+
+            loop.call_soon_threadsafe(queue.put_nowait, {
+                'type': 'start', 'kind': 'vc', 'sample_rate': sr,
+                'segments': total_segments, 'sentences': total_segments,
+                'duration': src['duration'], 'warnings': src['warnings'],
+            })
+
+            for i, seg in enumerate(segments):
+                a = max(0, min(wave.shape[1], int(round(seg['start'] * sr))))
+                b = max(a + 1, min(wave.shape[1], int(round(seg['end'] * sr))))
+                loop.call_soon_threadsafe(queue.put_nowait, {
+                    'type': 'progress', 'segment': i + 1, 'total': total_segments,
+                    'done': i, 'state': 'start',
+                    'start': seg['start'], 'end': seg['end'],
+                    'hard_split': seg['hard_split'],
+                })
+                fd, seg_path = tempfile.mkstemp(dir=VC_TMP_DIR, suffix='.wav')
+                os.close(fd)
+                try:
+                    torchaudio.save(seg_path, wave[:, a:b], sr)
+                    parts = [speech for speech in engine.vc(seg_path, prompt_wav, speed=p['speed'])]
+                finally:
+                    try:
+                        os.remove(seg_path)
+                    except OSError:
+                        pass
+                if not parts:
+                    raise RuntimeError('模型没有返回音频')
+                speech = torch.cat(parts, dim=1)
+                _fade_segment(speech, sr)
+                pcm = to_pcm16(speech.cpu())
+                total += speech.shape[1]
+                if first_ms is None:
+                    first_ms = round((time.time() - t_start) * 1000)
+                if p['stream']:
+                    loop.call_soon_threadsafe(queue.put_nowait, pcm)
+                else:
+                    pending.append(pcm)
+                loop.call_soon_threadsafe(queue.put_nowait, {
+                    'type': 'progress', 'segment': i + 1, 'total': total_segments,
+                    'done': i + 1, 'state': 'done',
+                    'start': seg['start'], 'end': seg['end'],
+                    'hard_split': seg['hard_split'],
+                })
+
+            if not p['stream']:
+                for chunk in pending:
+                    loop.call_soon_threadsafe(queue.put_nowait, chunk)
+            total_ms = round((time.time() - t_start) * 1000)
+            duration = round(total / sr, 2)
+            if entry:
+                entry['duration'] = duration
+                entry['ok'] = True
+            loop.call_soon_threadsafe(queue.put_nowait, {
+                'type': 'done', 'kind': 'vc', 'duration': duration,
+                'segments': total_segments,
+                'first_ms': first_ms if first_ms is not None else total_ms,
+                'total_ms': total_ms,
+                'rtf': round(total_ms / 1000 / duration, 3) if duration > 0 else None,
+                'warnings': src['warnings'],
+            })
+            last_used = time.time()
+        except Exception as e:  # noqa: BLE001
+            if entry:
+                entry['ok'] = False
+            loop.call_soon_threadsafe(queue.put_nowait, {'type': 'error', 'message': str(e)})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, DONE)
+
+    async with infer_lock:
+        ws_send_task = None
+        loop.run_in_executor(None, worker)
+        while True:
+            item = await queue.get()
+            if item is DONE:
+                break
+            if isinstance(item, (bytes, bytearray)):
+                ws_send_task = asyncio.ensure_future(ws.send_bytes(item))
+            else:
+                if ws_send_task is not None:
+                    await ws_send_task
+                    ws_send_task = None
+                await ws.send_json(item)
+        if ws_send_task is not None:
+            await ws_send_task
 
 
 @app.post('/api/tts')
@@ -1275,6 +1428,9 @@ async def ws_stream(ws: WebSocket):
     try:
         while True:
             req = json.loads(await ws.receive_text())
+            if req.get('type') == 'vc':
+                await _ws_vc(ws, ws_ip, req)
+                continue
             if req.get('type') != 'tts':
                 await ws.send_json({'type': 'error', 'message': 'unknown request type'})
                 continue
@@ -1401,7 +1557,7 @@ def decode_audio(path: str):
         out = path + '.decoded.wav'
         try:
             subprocess.run([ffmpeg, '-y', '-loglevel', 'error', '-i', path,
-                            '-ac', '1', '-ar', str(model.sample_rate), out],
+                            '-ac', '1', '-ar', str(engine.sample_rate or 24000), out],
                            check=True, timeout=120)
             speech, sr = torchaudio.load(out)
             return speech, sr, 'ffmpeg'
@@ -1449,6 +1605,187 @@ async def decode_endpoint(file: UploadFile = File(...)):
     buf = io.BytesIO()
     sf.write(buf, speech.squeeze(0).numpy(), model.sample_rate, format='WAV', subtype='PCM_16')
     return Response(content=buf.getvalue(), media_type='audio/wav')
+
+
+def vc_external_allowed(ip: str) -> bool:
+    return bool(service_cfg['tts_enabled']) or is_local_ip(ip)
+
+
+def _vc_cleanup() -> None:
+    now = time.time()
+    for sid, src in list(VC_SOURCES.items()):
+        if now - src['created'] <= VC_SOURCE_TTL:
+            continue
+        try:
+            os.remove(src['path'])
+        except OSError:
+            pass
+        VC_SOURCES.pop(sid, None)
+
+
+def _vc_source(source_id: str) -> dict:
+    src = VC_SOURCES.get(source_id)
+    if src and time.time() - src['created'] > VC_SOURCE_TTL:
+        try:
+            os.remove(src['path'])
+        except OSError:
+            pass
+        VC_SOURCES.pop(source_id, None)
+        src = None
+    if not src or not os.path.isfile(src['path']):
+        raise HTTPException(410, '源音频已过期，请重新添加')
+    return src
+
+
+def _parse_vc_params(req: dict) -> dict:
+    try:
+        speed = float(req.get('speed', 1.0))
+        flow_steps = int(req.get('flow_steps', 10))
+        seed = int(req.get('seed', 0) or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, 'invalid conversion params')
+    return {
+        'speed': max(0.5, min(2.0, speed)),
+        'flow_steps': max(2, min(40, flow_steps)),
+        'seed': seed,
+        'stream': bool(req.get('stream', True)),
+    }
+
+
+def _fade_segment(speech: torch.Tensor, sample_rate: int) -> None:
+    """10 ms in/out on every slice so independently generated seams stay click-free."""
+    n = min(speech.shape[1], max(1, int(sample_rate * 0.01)))
+    speech[:, :n] *= torch.linspace(0.0, 1.0, n, dtype=speech.dtype, device=speech.device)
+    speech[:, -n:] *= torch.linspace(1.0, 0.0, n, dtype=speech.dtype, device=speech.device)
+
+
+@app.post('/api/vc/source')
+async def vc_source(file: UploadFile = File(...), request: Request = None):
+    """Decode and plan a source clip for voice conversion.
+
+    The response already contains the final segment plan, so the UI can show
+    "8 段" before the user starts and the WS handler does not have to redo the
+    analysis. Files stay in a temp cache for one hour.
+    """
+    ip = request.client.host if request and request.client else '?'
+    if not vc_external_allowed(ip):
+        raise HTTPException(409, '对外合成接口已停用')
+    if file.size and file.size > 200 * 1024 * 1024:
+        raise HTTPException(400, 'audio file too large (max 200 MB)')
+
+    suffix = os.path.splitext(file.filename or '')[1] or '.audio'
+    fd, tmp = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    try:
+        with open(tmp, 'wb') as f:
+            shutil.copyfileobj(file.file, f)
+        speech, sr, decoder = decode_audio(tmp)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        raise HTTPException(400, 'cannot decode audio file')
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+    if speech.shape[0] > 1:
+        speech = speech.mean(dim=0, keepdim=True)
+    target_sr = int(engine.sample_rate or 24000)
+    if sr != target_sr:
+        speech = torchaudio.functional.resample(speech, sr, target_sr)
+    seconds = speech.shape[1] / target_sr
+    if seconds < vc_segment.MIN_SOURCE_SEC:
+        raise HTTPException(400, '源语音太短，请提供至少 2 秒的声音')
+    if seconds > vc_segment.MAX_SOURCE_SEC:
+        raise HTTPException(400, '源语音太长，单次最多 10 分钟')
+
+    segments, warnings = vc_segment.plan_segments(speech.squeeze(0).numpy(), target_sr)
+    os.makedirs(VC_TMP_DIR, exist_ok=True)
+    _vc_cleanup()
+    sid = uuid.uuid4().hex
+    out_path = os.path.join(VC_TMP_DIR, sid + '.wav')
+    torchaudio.save(out_path, speech, target_sr)
+    VC_SOURCES[sid] = {
+        'path': out_path,
+        'name': file.filename or 'source.wav',
+        'duration': round(seconds, 3),
+        'sample_rate': target_sr,
+        'segments': segments,
+        'warnings': warnings,
+        'created': time.time(),
+        'decoder': decoder,
+    }
+    print('[vc] source {}: {:.2f}s, {} segment(s) via {}'.format(
+        sid[:8], seconds, len(segments), decoder), flush=True)
+    return {
+        'source_id': sid,
+        'name': VC_SOURCES[sid]['name'],
+        'duration': VC_SOURCES[sid]['duration'],
+        'sample_rate': target_sr,
+        'segments': segments,
+        'warnings': warnings,
+    }
+
+
+@app.post('/api/vc')
+async def vc_sync(source_id: str = Form(...), voice_id: str = Form(''),
+                  speed: float = Form(1.0), seed: int = Form(0),
+                  flow_steps: int = Form(10), request: Request = None):
+    """One-shot voice conversion for short clips (curl / third-party clients).
+
+    Long audio belongs on the WS endpoint: a 10-minute request would outlive
+    normal HTTP timeouts and has no progress channel.
+    """
+    ip = request.client.host if request and request.client else '?'
+    if not vc_external_allowed(ip):
+        raise HTTPException(409, '对外合成接口已停用')
+    src = _vc_source(source_id)
+    if len(src['segments']) > 1:
+        raise HTTPException(400, '长音频请使用应用内的分段转换接口')
+    wanted = voice_id or service_cfg['default_voice_id']
+    try:
+        v = find_voice(wanted) if wanted else resolve_voice('')
+    except HTTPException:
+        if voice_id:
+            raise
+        v = resolve_voice('')
+    p = _parse_vc_params({'speed': speed, 'seed': seed, 'flow_steps': flow_steps})
+    prompt_wav = os.path.join(v['dir'], 'prompt.wav')
+    entry = log_synth_start(ip, v['name'], '语音转换 · {}'.format(src['name']))
+    chunks = []
+
+    def run():
+        global last_used
+        last_used = time.time()
+        get_model()
+        ensure_resident()
+        engine.set_params(flow_steps=p['flow_steps'])
+        if engine.supports_seed:
+            torch.manual_seed(p['seed'])
+        for speech in engine.vc(src['path'], prompt_wav, speed=p['speed']):
+            chunks.append(speech)
+        last_used = time.time()
+
+    try:
+        async with infer_lock:
+            await asyncio.get_running_loop().run_in_executor(None, run)
+        if not chunks:
+            raise RuntimeError('模型没有返回音频')
+        entry['duration'] = round(sum(c.shape[1] for c in chunks) / model.sample_rate, 2)
+        entry['ok'] = True
+    except Exception:
+        entry['ok'] = False
+        raise
+    speech = torch.cat(chunks, dim=1)
+    import io
+    buf = io.BytesIO()
+    torchaudio.save(buf, speech, model.sample_rate, format='wav')
+    from fastapi.responses import Response
+    return Response(
+        content=buf.getvalue(),
+        media_type='audio/wav',
+        headers={'X-Duration': str(speech.shape[1] / model.sample_rate)},
+    )
 
 
 @app.post('/api/clone')

@@ -344,6 +344,34 @@ class Engine:
         for out in gen:
             yield out['tts_speech']
 
+    def vc(self, source_wav: str, prompt_wav: str, speed: float = 1.0):
+        """Voice conversion: keep the source delivery, swap in the target timbre.
+
+        The model's internal streaming path is deliberately not used here: it
+        deadlocks on Windows/CUDA (the same reason synth() forces stream=False).
+        Long sources are streamed by segments in app.py instead.
+
+        Each source slice is written to a temporary wav because the upstream
+        frontend loads a path, not a tensor. The prompt feature cache in
+        cache_prompt_features() means the target timbre is tokenized once.
+        """
+        if self.is_ov:
+            try:
+                outs = [out['tts_speech'] for out in
+                        self.model.inference_vc(source_wav, prompt_wav, stream=False, speed=speed)]
+            except RuntimeError as e:
+                # OpenVINO can validate a cached graph against a stale prompt
+                # shape once after the target voice changes; one retry fixes it.
+                msg = str(e)
+                if not ('Check' in msg and 'failed at' in msg):
+                    raise
+                outs = [out['tts_speech'] for out in
+                        self.model.inference_vc(source_wav, prompt_wav, stream=False, speed=speed)]
+            yield from outs
+            return
+        for out in self.model.inference_vc(source_wav, prompt_wav, stream=False, speed=speed):
+            yield out['tts_speech']
+
     # -- reporting --------------------------------------------------------
     def describe(self) -> dict:
         return {
