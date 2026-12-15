@@ -1151,6 +1151,42 @@ def split_sentences(text: str, min_len: int = 18) -> list:
     return out or ([text] if text else [])
 
 
+_TRAILING_CLOSERS = "”’」』）)】》〉〕］｝]}\"'"
+
+
+def _sentence_pause_sec(prev_text: str, index: int = 0, seed: int = 0) -> float:
+    """Breath-like pause after one synthesized sentence before the next."""
+    tail = (prev_text or '').rstrip()
+    while tail and tail[-1] in _TRAILING_CLOSERS:
+        tail = tail[:-1].rstrip()
+    if tail.endswith(('……', '…', '...', '——', '—')):
+        base = 0.42
+    elif tail and tail[-1] in '！？!?':
+        base = 0.38
+    elif tail and tail[-1] in '。．.':
+        base = 0.32
+    elif tail and tail[-1] in '；;':
+        base = 0.24
+    else:
+        base = 0.28
+    # Small deterministic variation avoids mechanically identical pauses while
+    # keeping the same seed reproducible.
+    h = (int(seed or 0) * 1103515245 + (int(index) + 1) * 12345 + 0x9E3779B9) & 0xFFFFFFFF
+    jitter = ((h & 0xFFFF) / 65535.0 * 2.0 - 1.0) * 0.03
+    return round(base + jitter, 3)
+
+
+def _fade_edges(speech: torch.Tensor, sample_rate: int, fade_in: bool, fade_out: bool) -> None:
+    """10 ms ramps at splice edges so independently generated seams stay click-free."""
+    if speech.shape[1] <= 0:
+        return
+    n = min(speech.shape[1], max(1, int(sample_rate * 0.01)))
+    if fade_in:
+        speech[:, :n] *= torch.linspace(0.0, 1.0, n, dtype=speech.dtype, device=speech.device)
+    if fade_out:
+        speech[:, -n:] *= torch.linspace(1.0, 0.0, n, dtype=speech.dtype, device=speech.device)
+
+
 # per-request generation params (applied under infer_lock)
 current_params = {
     'top_k': 25,          # LLM sampling top-k
@@ -1172,8 +1208,10 @@ def install_param_hooks() -> None:
 
 
 def build_gen(text: str, v: dict, p: dict):
-    """Sentence-wise generation, yielding per-sentence chunks.
+    """Yield ``(kind, index, total, sentence, speech)`` items for one request.
 
+    ``kind == 'speech'`` carries a synthesized sentence; ``kind == 'gap'`` is
+    the short silence inserted before the next sentence (never after the last).
     p: speed, seed, instruct, text_frontend, sent_min_len
     Model-internal stream mode deadlocks on Windows (CUDA streams across
     threads); sentence splitting gives the same streaming UX on a proven path.
@@ -1189,9 +1227,25 @@ def build_gen(text: str, v: dict, p: dict):
     prompt_text = '{}{}{}'.format(SYS_PROMPT, EOP, v.get('prompt_text', ''))
     text_frontend = bool(p.get('text_frontend', True))
     instruct = '{} {}{}'.format(SYS_PROMPT, p['instruct'], EOP) if p.get('instruct') else ''
-    for sent in split_sentences(text, p.get('sent_min_len', 18)):
-        yield from engine.synth(sent, prompt_text, prompt_wav, instruct=instruct,
-                                speed=p.get('speed', 1.0), text_frontend=text_frontend)
+    sentences = split_sentences(text, p.get('sent_min_len', 18))
+    total = len(sentences)
+    sample_rate = model.sample_rate
+    for index, sent in enumerate(sentences):
+        parts = [part for part in engine.synth(
+            sent, prompt_text, prompt_wav, instruct=instruct,
+            speed=p.get('speed', 1.0), text_frontend=text_frontend,
+        ) if part is not None and part.shape[1] > 0]
+        if not parts:
+            raise RuntimeError('模型没有返回音频')
+        speech = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+        # Only touch edges that meet a synthetic seam; a lone sentence keeps
+        # its original start/end untouched.
+        _fade_edges(speech, sample_rate, fade_in=index > 0, fade_out=index + 1 < total)
+        yield ('speech', index, total, sent, speech)
+        if index + 1 < total:
+            gap_samples = max(1, int(round(
+                _sentence_pause_sec(sent, index, p.get('seed', 0)) * sample_rate)))
+            yield ('gap', index, total, sent, speech.new_zeros((speech.shape[0], gap_samples)))
 
 
 def to_pcm16(t: torch.Tensor) -> bytes:
@@ -1392,7 +1446,7 @@ async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed
         last_used = time.time()
         get_model()
         ensure_resident()
-        for speech in build_gen(text, v, p):
+        for _kind, _index, _total, _sent, speech in build_gen(text, v, p):
             chunks.append(speech)
         last_used = time.time()
 
@@ -1483,18 +1537,18 @@ async def ws_stream(ws: WebSocket):
                     loop.call_soon_threadsafe(queue.put_nowait, {
                         'type': 'start', 'sample_rate': sr, 'sentences': total_sents,
                     })
-                    for done_n, speech in enumerate(build_gen(text, v, p), 1):
+                    for kind, index, total_n, _sent, speech in build_gen(text, v, p):
                         pcm = to_pcm16(speech)
                         total += speech.shape[1]
-                        if first_ms is None:
+                        if kind == 'speech' and first_ms is None:
                             first_ms = round((time.time() - t_start) * 1000)
                         if p['stream']:
                             loop.call_soon_threadsafe(queue.put_nowait, pcm)
                         else:
                             pending.append(pcm)
-                        if done_n < total_sents:
+                        if kind == 'gap':
                             loop.call_soon_threadsafe(queue.put_nowait, {
-                                'type': 'progress', 'done': done_n, 'total': total_sents,
+                                'type': 'progress', 'done': index + 1, 'total': total_n,
                             })
                     if not p['stream']:
                         for chunk in pending:
@@ -1657,9 +1711,7 @@ def _parse_vc_params(req: dict) -> dict:
 
 def _fade_segment(speech: torch.Tensor, sample_rate: int) -> None:
     """10 ms in/out on every slice so independently generated seams stay click-free."""
-    n = min(speech.shape[1], max(1, int(sample_rate * 0.01)))
-    speech[:, :n] *= torch.linspace(0.0, 1.0, n, dtype=speech.dtype, device=speech.device)
-    speech[:, -n:] *= torch.linspace(1.0, 0.0, n, dtype=speech.dtype, device=speech.device)
+    _fade_edges(speech, sample_rate, fade_in=True, fade_out=True)
 
 
 @app.post('/api/vc/source')
