@@ -1134,9 +1134,22 @@ def voice_sample(vid: str):
 import re
 
 
+_SENTENCE_END_RE = re.compile(
+    r'[。！？；\n]+[”’」』）)】》〉〕］｝"\']*'
+    r'|[.!?]+[”’"\')\]]*\s+'
+)
+
+
 def split_sentences(text: str, min_len: int = 18) -> list:
-    parts = re.split(r'(?<=[。！？；\n])|(?<=[.!?])\s+', text)
-    parts = [p.strip() for p in parts if p.strip()]
+    parts, start = [], 0
+    for m in _SENTENCE_END_RE.finditer(text):
+        p = text[start:m.end()].strip()
+        if p:
+            parts.append(p)
+        start = m.end()
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
     out, buf = [], ''
     for p in parts:
         buf += p
@@ -1160,31 +1173,54 @@ def _sentence_pause_sec(prev_text: str, index: int = 0, seed: int = 0) -> float:
     while tail and tail[-1] in _TRAILING_CLOSERS:
         tail = tail[:-1].rstrip()
     if tail.endswith(('……', '…', '...', '——', '—')):
-        base = 0.42
+        base = 0.68
     elif tail and tail[-1] in '！？!?':
-        base = 0.38
+        base = 0.58
     elif tail and tail[-1] in '。．.':
-        base = 0.32
+        base = 0.52
     elif tail and tail[-1] in '；;':
-        base = 0.24
+        base = 0.42
     else:
-        base = 0.28
+        base = 0.46
     # Small deterministic variation avoids mechanically identical pauses while
     # keeping the same seed reproducible.
     h = (int(seed or 0) * 1103515245 + (int(index) + 1) * 12345 + 0x9E3779B9) & 0xFFFFFFFF
-    jitter = ((h & 0xFFFF) / 65535.0 * 2.0 - 1.0) * 0.03
+    jitter = ((h & 0xFFFF) / 65535.0 * 2.0 - 1.0) * 0.04
     return round(base + jitter, 3)
 
 
-def _fade_edges(speech: torch.Tensor, sample_rate: int, fade_in: bool, fade_out: bool) -> None:
-    """10 ms ramps at splice edges so independently generated seams stay click-free."""
+def _trim_edge_silence(speech: torch.Tensor, sample_rate: int, trim_head: bool, trim_tail: bool) -> torch.Tensor:
+    """Trim model padding only on synthetic seam edges, keeping a few ms of pad."""
+    if speech.shape[1] <= 0:
+        return speech
+    env = speech.abs().amax(dim=0)
+    peak = float(env.max().item())
+    if peak <= 0.0:
+        return speech
+    thr = max(peak * 0.01, 1e-4)
+    active = torch.nonzero(env > thr, as_tuple=False).flatten()
+    if active.numel() == 0:
+        return speech
+    pad = int(sample_rate * 0.008)
+    start = max(0, int(active[0].item()) - pad) if trim_head else 0
+    end = min(speech.shape[1], int(active[-1].item()) + 1 + pad) if trim_tail else speech.shape[1]
+    if end - start < max(1, int(sample_rate * 0.02)):
+        return speech
+    if start == 0 and end == speech.shape[1]:
+        return speech
+    return speech[:, start:end].clone()
+
+
+def _fade_edges(speech: torch.Tensor, sample_rate: int, fade_in: bool, fade_out: bool, fade_sec: float = 0.035) -> None:
+    """Raised-cosine ramps at splice edges so independently generated seams stay smooth."""
     if speech.shape[1] <= 0:
         return
-    n = min(speech.shape[1], max(1, int(sample_rate * 0.01)))
+    n = min(speech.shape[1], max(1, int(sample_rate * fade_sec)))
+    ramp = 0.5 - 0.5 * torch.cos(torch.linspace(0.0, torch.pi, n, dtype=speech.dtype, device=speech.device))
     if fade_in:
-        speech[:, :n] *= torch.linspace(0.0, 1.0, n, dtype=speech.dtype, device=speech.device)
+        speech[:, :n] *= ramp
     if fade_out:
-        speech[:, -n:] *= torch.linspace(1.0, 0.0, n, dtype=speech.dtype, device=speech.device)
+        speech[:, -n:] *= ramp.flip(0)
 
 
 # per-request generation params (applied under infer_lock)
@@ -1239,8 +1275,12 @@ def build_gen(text: str, v: dict, p: dict):
             raise RuntimeError('模型没有返回音频')
         speech = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
         # Only touch edges that meet a synthetic seam; a lone sentence keeps
-        # its original start/end untouched.
-        _fade_edges(speech, sample_rate, fade_in=index > 0, fade_out=index + 1 < total)
+        # its original start/end untouched. Trim the model's own silent padding
+        # first so the fade lands on real speech instead of vanishing in silence.
+        if total > 1:
+            speech = _trim_edge_silence(
+                speech, sample_rate, trim_head=index > 0, trim_tail=index + 1 < total)
+            _fade_edges(speech, sample_rate, fade_in=index > 0, fade_out=index + 1 < total)
         yield ('speech', index, total, sent, speech)
         if index + 1 < total:
             gap_samples = max(1, int(round(
@@ -1711,7 +1751,7 @@ def _parse_vc_params(req: dict) -> dict:
 
 def _fade_segment(speech: torch.Tensor, sample_rate: int) -> None:
     """10 ms in/out on every slice so independently generated seams stay click-free."""
-    _fade_edges(speech, sample_rate, fade_in=True, fade_out=True)
+    _fade_edges(speech, sample_rate, fade_in=True, fade_out=True, fade_sec=0.01)
 
 
 @app.post('/api/vc/source')
