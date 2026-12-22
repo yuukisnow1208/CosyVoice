@@ -1,0 +1,626 @@
+"""Local TTS engine registry and worker supervisor.
+
+CosyVoice3 stays in-process; additional local engines (IndexTTS-2.5 and
+GPT-SoVITS V5) each run in their own Python environment as an isolated worker
+subprocess that speaks a tiny HTTP protocol:
+
+  GET  /health   -> {ok, state: loading|ready|error, engine, sample_rate, error}
+  POST /synth    -> raw PCM16 LE bytes, header X-Sample-Rate
+  POST /shutdown -> graceful exit
+
+Only one heavy local engine is allowed in VRAM at a time, so callers coordinate
+with app.py's infer_lock and call stop_all/stop_others when switching.
+"""
+import atexit
+import json
+import os
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+
+WORKER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'engine_workers')
+
+_SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _manifest_candidates():
+    out = []
+    explicit = os.environ.get('COSYVOICE_PROVIDERS_FILE')
+    if explicit:
+        out.append(explicit)
+    out.append(os.path.join(_SERVER_DIR, 'providers.json'))
+    out.append(os.path.join(_SERVER_DIR, '..', '..', 'studio', 'shared', 'providers.json'))
+    return out
+
+
+def _load_manifest() -> dict:
+    for path in _manifest_candidates():
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get('local'), list):
+                return data
+        except Exception:  # noqa: BLE001
+            continue
+    return {'schema': 1, 'local': [], 'cloud': []}
+
+
+MANIFEST = _load_manifest()
+
+
+def _to_spec(p: dict) -> dict:
+    variants = p.get('variants') or []
+    var_ids = [v.get('id') if isinstance(v, dict) else str(v) for v in variants]
+    return {
+        'id': p['id'],
+        'name': p.get('name', p['id']),
+        'short': p.get('short', p.get('name', p['id'])),
+        'vendor': p.get('vendor', ''),
+        'description': p.get('description', ''),
+        'license': p.get('license', ''),
+        'sample_rate': p.get('sample_rate', 24000),
+        'builtin': bool(p.get('builtin')),
+        'runtime': p.get('runtime', 'builtin' if p.get('builtin') else 'worker'),
+        'adapter': p.get('adapter', 'cosyvoice' if p.get('builtin') else 'worker'),
+        'worker': p.get('worker', ''),
+        'languages': p.get('languages', []),
+        'language_options': p.get('language_options', []),
+        'variants': var_ids,
+        'variant_options': variants,
+        'default_variant': p.get('default_variant') or (var_ids[0] if var_ids else ''),
+        'vocab_dir': p.get('vocab_dir') or p['id'],
+        'model_layout': p.get('model_layout') or 'embedded',
+        'requires_prompt_text': bool(p.get('requires_prompt_text')),
+        'prompt_max_seconds': int(p.get('prompt_max_seconds') or (30 if p.get('builtin') else 15)),
+        'capabilities': p.get('capabilities', {}),
+        'param_schema': p.get('param_schema', []),
+        'summary_fields': p.get('summary_fields', []),
+        'requirements': p.get('requirements', {}),
+        'worker_payload': p.get('worker_payload', {}),
+        'assets': p.get('assets', {}),
+        'python_label': p.get('python_label', ''),
+    }
+
+
+ENGINE_SPECS = [_to_spec(p) for p in MANIFEST.get('local', [])]
+SPEC_BY_ID = {s['id']: s for s in ENGINE_SPECS}
+EXTERNAL_IDS = [s['id'] for s in ENGINE_SPECS if not s.get('builtin')]
+VARIANTS = {s['id']: list(s.get('variants') or []) for s in ENGINE_SPECS}
+BUILTIN_IDS = [s['id'] for s in ENGINE_SPECS if s.get('builtin')]
+
+
+class EngineUnavailable(RuntimeError):
+    """Engine files/python are missing or its worker failed to start."""
+
+
+def user_dir() -> str:
+    return os.environ.get('COSYVOICE_USER_DIR', 'E:/CosyVoice3/studio/data')
+
+
+def engines_root() -> str:
+    return os.environ.get('COSYVOICE_ENGINES_DIR') or os.path.join(user_dir(), 'engines')
+
+
+def _overrides() -> dict:
+    try:
+        with open(os.path.join(user_dir(), 'engines.json'), encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _env_path(eid: str, key: str) -> str:
+    return os.environ.get('COSYVOICE_{}_{}'.format(eid.upper(), key.upper()), '')
+
+
+def _default_python(venv_dir: str) -> str:
+    if os.name == 'nt':
+        standalone = os.path.join(venv_dir, 'python', 'python.exe')
+        if os.path.isfile(standalone):
+            return standalone
+        return os.path.join(venv_dir, 'Scripts', 'python.exe')
+    standalone = os.path.join(venv_dir, 'python', 'bin', 'python')
+    if os.path.isfile(standalone):
+        return standalone
+    return os.path.join(venv_dir, 'bin', 'python')
+
+
+def _prebuilt_env_dir(base: str) -> str:
+    return os.path.join(base, 'env')
+
+
+ENGINE_ENV_VERSION = 1
+
+
+def _python_ready(eid: str, cfg: dict) -> bool:
+    py = cfg['python']
+    if not os.path.isfile(py):
+        return False
+    env_dir = os.path.abspath(_prebuilt_env_dir(cfg['base']))
+    py_abs = os.path.abspath(py)
+    try:
+        managed = os.path.commonpath([py_abs, env_dir]) == env_dir
+    except ValueError:
+        managed = False
+    if not managed:
+        return True
+    try:
+        with open(os.path.join(env_dir, 'env-meta.json'), encoding='utf-8') as f:
+            meta = json.load(f)
+        if meta.get('engine') != eid or meta.get('kind') not in ('gpu', 'cpu'):
+            return False
+        return int(meta.get('env_version') or 0) >= ENGINE_ENV_VERSION
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def resolve_config(eid: str) -> dict:
+    if eid not in SPEC_BY_ID:
+        raise KeyError(eid)
+    spec = SPEC_BY_ID[eid]
+    ov = _overrides().get(eid)
+    ov = ov if isinstance(ov, dict) else {}
+    base = os.path.join(engines_root(), spec.get('vocab_dir') or eid)
+    src = ov.get('src') or _env_path(eid, 'src') or os.path.join(base, 'src')
+    if spec.get('model_layout') == 'separate':
+        models = ov.get('models') or _env_path(eid, 'models') or os.path.join(base, 'models')
+    else:
+        models = ov.get('models') or _env_path(eid, 'models') or src
+    if ov.get('venv'):
+        venv = ov['venv']
+    elif os.path.isfile(_default_python(_prebuilt_env_dir(base))):
+        venv = _prebuilt_env_dir(base)
+    else:
+        venv = os.path.join(base, 'venv')
+    python = ov.get('python') or _env_path(eid, 'python') or _default_python(venv)
+    variant = str(ov.get('variant') or spec.get('default_variant') or '')
+    if variant not in (spec.get('variants') or []):
+        variant = spec.get('variants')[0] if spec.get('variants') else ''
+    device = str(ov.get('device') or 'auto')
+    cfg = {
+        'id': eid, 'base': base, 'src': src, 'models': models,
+        'venv': venv, 'python': python, 'variant': variant, 'device': device,
+    }
+    if eid == 'index25':
+        cfg['qwen_emo'] = ov.get('qwen_emo', 'auto')
+    elif eid == 'gsv5':
+        cfg['gpt_weights'] = str(ov.get('gpt_weights') or '').strip()
+        cfg['sovits_weights'] = str(ov.get('sovits_weights') or '').strip()
+    elif eid == 'voxcpm':
+        cfg['lora_weights'] = str(ov.get('lora_weights') or '').strip()
+    return cfg
+
+
+def _requirements(eid: str) -> dict:
+    spec = SPEC_BY_ID.get(eid) or {}
+    req = spec.get('requirements')
+    return req if isinstance(req, dict) else {}
+
+
+def _src_required(eid: str) -> list:
+    return list(_requirements(eid).get('source') or [])
+
+
+def _models_required(eid: str, cfg: dict) -> list:
+    req = _requirements(eid)
+    out = list(req.get('models') or [])
+    variant = cfg.get('variant') or (SPEC_BY_ID.get(eid, {}).get('default_variant') or '')
+    by_variant = req.get('variant_models') or {}
+    if isinstance(by_variant, dict):
+        out += list(by_variant.get(variant) or [])
+    return out
+
+
+def _check(cfg: dict) -> dict:
+    eid = cfg['id']
+    missing = []
+    for rel in _src_required(eid):
+        if not os.path.exists(os.path.join(cfg['src'], rel)):
+            missing.append('src/' + rel)
+    for rel in _models_required(eid, cfg):
+        if not os.path.isfile(os.path.join(cfg['models'], rel)):
+            missing.append('models/' + rel)
+    py_ok = _python_ready(eid, cfg)
+    if not py_ok:
+        missing.append('python')
+    warnings = []
+    for warn in (_requirements(eid).get('warnings') or []):
+        files = warn.get('files') or []
+        if files and not all(os.path.isfile(os.path.join(cfg['models'], f)) for f in files):
+            warnings.append(warn.get('id') or 'warning')
+    return {
+        'installed': len(missing) == 0,
+        'needs_env': not py_ok and all(
+            os.path.exists(os.path.join(cfg['src'], r)) for r in _src_required(eid)
+        ) and all(
+            os.path.isfile(os.path.join(cfg['models'], r)) for r in _models_required(eid, cfg)
+        ),
+        'missing': missing,
+        'warnings': warnings,
+    }
+
+
+# --- worker process supervision -------------------------------------------------
+
+_workers: dict = {}
+_workers_guard = threading.RLock()
+
+
+def _worker(eid: str) -> dict:
+    with _workers_guard:
+        w = _workers.get(eid)
+        if w is None:
+            w = {
+                'proc': None, 'port': 0, 'state': 'stopped', 'error': '',
+                't0': 0.0, 'log': '', 'health': {}, 'lock': threading.RLock(),
+            }
+            _workers[eid] = w
+        return w
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def _http_json(url: str, payload=None, timeout: float = 2.0) -> dict:
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+    req = urllib.request.Request(url, data=data, headers=headers,
+                                 method='POST' if data is not None else 'GET')
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+def _health(port: int, timeout: float = 1.5) -> dict:
+    try:
+        return _http_json('http://127.0.0.1:{}/health'.format(port), timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _tail(path: str, limit: int = 1200) -> str:
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            return f.read().decode('utf-8', errors='replace').strip()
+    except Exception:  # noqa: BLE001
+        return ''
+
+
+def _alive(w: dict) -> bool:
+    p = w.get('proc')
+    return p is not None and p.poll() is None
+
+
+def _wait_ready(w: dict, proc, timeout: float) -> dict:
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            w['error'] = 'worker exited (code {})\n{}'.format(proc.returncode, _tail(w['log']))
+            w['state'] = 'error'
+            raise EngineUnavailable('引擎进程已退出：\n' + w['error'][-900:])
+        h = _health(w['port'])
+        if h:
+            last = h
+            w['health'] = h
+            state = h.get('state')
+            if state == 'ready':
+                w['state'] = 'ready'
+                w['error'] = ''
+                return h
+            if state == 'error':
+                w['error'] = str(h.get('error') or 'engine load failed')
+                w['state'] = 'error'
+                raise EngineUnavailable(w['error'])
+            if state == 'loading':
+                w['state'] = 'loading'
+        time.sleep(0.4)
+    msg = 'engine load timed out after {:.0f}s'.format(timeout)
+    if last.get('error'):
+        msg = str(last['error'])
+    w['error'] = msg
+    w['state'] = 'error'
+    raise EngineUnavailable(msg)
+
+
+def _spawn(eid: str, cfg: dict, load_timeout: float) -> dict:
+    spec = SPEC_BY_ID[eid]
+    worker_script = os.path.join(WORKER_DIR, spec['worker'])
+    if not os.path.isfile(worker_script):
+        raise EngineUnavailable('worker script missing: ' + worker_script)
+    w = _worker(eid)
+    if _alive(w):
+        return w
+    port = _free_port()
+    args = [
+        cfg['python'], worker_script,
+        '--port', str(port),
+        '--src', cfg['src'],
+        '--models', cfg['models'],
+        '--device', cfg.get('device') or 'auto',
+    ]
+    if cfg.get('variant'):
+        args += ['--variant', cfg['variant']]
+    if eid == 'index25':
+        args += ['--qwen-emo', str(cfg.get('qwen_emo', 'auto'))]
+    elif eid == 'gsv5':
+        if cfg.get('gpt_weights'):
+            args += ['--gpt-weights', str(cfg['gpt_weights'])]
+        if cfg.get('sovits_weights'):
+            args += ['--sovits-weights', str(cfg['sovits_weights'])]
+    elif eid == 'voxcpm':
+        if cfg.get('lora_weights'):
+            args += ['--lora-weights', str(cfg['lora_weights'])]
+    env = os.environ.copy()
+    env.pop('PYTHONHOME', None)
+    env.pop('PYTHONPATH', None)
+    env['PYTHONNOUSERSITE'] = '1'
+    env['PYTHONUTF8'] = '1'
+    env['PYTHONIOENCODING'] = 'utf-8:replace'
+    env.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')
+    env['COSYVOICE_ENGINE_ID'] = eid
+    if eid == 'gsv5':
+        bert = os.path.join(cfg['models'], 'GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large')
+        if os.path.isdir(bert):
+            env['bert_path'] = bert
+        for cand in (os.path.join(cfg['src'], 'nltk_data'), os.path.join(cfg['venv'], 'nltk_data')):
+            if os.path.isdir(cand):
+                env['NLTK_DATA'] = cand
+                break
+    log_path = os.path.join(user_dir(), 'logs')
+    os.makedirs(log_path, exist_ok=True)
+    log_file = os.path.join(log_path, '{}-worker.log'.format(eid))
+    w['log'] = log_file
+    creation = 0x08000000 if os.name == 'nt' else 0  # CREATE_NO_WINDOW
+    log_fh = open(log_file, 'ab')
+    try:
+        log_fh.write('\n=== {} start {} ===\n'.format(time.strftime('%Y-%m-%d %H:%M:%S'),
+                                                   ' '.join(args)).encode('utf-8', errors='replace'))
+        log_fh.flush()
+        cwd = cfg['src'] if os.path.isdir(cfg['src']) else None
+        proc = subprocess.Popen(args, cwd=cwd, env=env, stdout=log_fh, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, creationflags=creation)
+    finally:
+        log_fh.close()
+    w.update({'proc': proc, 'port': port, 'state': 'loading', 'error': '', 't0': time.time(), 'health': {}})
+    try:
+        health = _wait_ready(w, proc, load_timeout)
+    except Exception:
+        _terminate(w)
+        raise
+    w['health'] = health
+    return w
+
+
+def _terminate(w: dict) -> None:
+    proc = w.get('proc')
+    port = w.get('port') or 0
+    if proc is not None and proc.poll() is None:
+        if port:
+            try:
+                _http_json('http://127.0.0.1:{}/shutdown'.format(port), {}, timeout=1.5)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            proc.wait(timeout=4)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:  # noqa: BLE001
+                    pass
+    w['proc'] = None
+    w['port'] = 0
+    if w.get('state') != 'error':
+        w['state'] = 'stopped'
+    w['health'] = {}
+
+
+def stop_worker(eid: str) -> None:
+    if eid not in SPEC_BY_ID or SPEC_BY_ID[eid].get('builtin'):
+        return
+    w = _worker(eid)
+    with w['lock']:
+        _terminate(w)
+
+
+def stop_all() -> None:
+    for eid in EXTERNAL_IDS:
+        stop_worker(eid)
+
+
+def stop_others(keep: str) -> None:
+    for eid in EXTERNAL_IDS:
+        if eid != keep:
+            stop_worker(eid)
+
+
+def ensure_worker(eid: str, load_timeout: float = None) -> dict:
+    if eid not in SPEC_BY_ID or SPEC_BY_ID[eid].get('builtin'):
+        raise EngineUnavailable('not an external engine: {}'.format(eid))
+    cfg = resolve_config(eid)
+    chk = _check(cfg)
+    if not chk['installed']:
+        if chk['needs_env']:
+            raise EngineUnavailable('{} 的独立 Python 环境尚未安装'.format(SPEC_BY_ID[eid]['name']))
+        raise EngineUnavailable('{} 文件不完整，缺少：{}'.format(
+            SPEC_BY_ID[eid]['name'], '、'.join(chk['missing'][:6])))
+    if load_timeout is None:
+        try:
+            load_timeout = float(os.environ.get('COSYVOICE_ENGINE_LOAD_TIMEOUT', '600'))
+        except ValueError:
+            load_timeout = 600.0
+    w = _worker(eid)
+    with w['lock']:
+        if _alive(w):
+            h = _health(w['port'])
+            state = h.get('state') if h else ''
+            if state == 'ready':
+                w['state'] = 'ready'
+                w['health'] = h
+                return w
+            if state == 'loading':
+                w['state'] = 'loading'
+                try:
+                    _wait_ready(w, w['proc'], load_timeout)
+                except Exception:
+                    _terminate(w)
+                    raise
+                return w
+            if state == 'error':
+                w['error'] = str(h.get('error') or 'engine load failed')
+                w['state'] = 'error'
+                raise EngineUnavailable(w['error'])
+        # stale process or dead
+        if w.get('proc') is not None:
+            _terminate(w)
+        return _spawn(eid, cfg, load_timeout)
+
+
+def wait_worker_ready(eid: str, timeout: float = 600.0) -> None:
+    ensure_worker(eid, timeout)
+
+
+def worker_health(eid: str, timeout: float = 1.5) -> dict:
+    w = _worker(eid)
+    if not _alive(w):
+        return {}
+    return _health(w['port'], timeout=timeout)
+
+
+def synth_sentence(eid: str, payload: dict, timeout: float = 600.0):
+    """POST one sentence to the worker; returns (float32 tensor[1,N], sample_rate)."""
+    if eid not in SPEC_BY_ID:
+        raise EngineUnavailable('unknown engine: {}'.format(eid))
+    w = ensure_worker(eid)
+    url = 'http://127.0.0.1:{}/synth'.format(w['port'])
+    body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            sr = int(resp.headers.get('X-Sample-Rate') or w['health'].get('sample_rate') or
+                     SPEC_BY_ID[eid]['sample_rate'])
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode('utf-8', errors='replace')
+            msg = json.loads(detail).get('error') or json.loads(detail).get('message') or detail
+        except Exception:  # noqa: BLE001
+            msg = str(e)
+        raise RuntimeError('{} 合成失败：{}'.format(SPEC_BY_ID[eid]['short'], msg))
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError('{} 合成失败：{}'.format(SPEC_BY_ID[eid]['short'], e))
+    if len(raw) < 2:
+        raise RuntimeError('{} 没有返回音频'.format(SPEC_BY_ID[eid]['short']))
+    if len(raw) % 2:
+        raw = raw[:-1]
+    import numpy as np
+    import torch
+    pcm = np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768.0
+    return torch.from_numpy(pcm.copy()).unsqueeze(0), sr
+
+
+def status(eid: str) -> dict:
+    spec = SPEC_BY_ID.get(eid)
+    if not spec:
+        raise KeyError(eid)
+    base = {
+        'id': eid, 'name': spec['name'], 'short': spec['short'],
+        'description': spec['description'], 'license': spec['license'],
+        'sample_rate': spec['sample_rate'], 'languages': spec.get('languages', []),
+        'variants': spec.get('variants', []), 'builtin': bool(spec.get('builtin')),
+        'requires_prompt_text': bool(spec.get('requires_prompt_text')),
+        'prompt_max_seconds': int(spec.get('prompt_max_seconds') or 15),
+        'language_options': spec.get('language_options', []),
+        'capabilities': spec.get('capabilities', {}),
+    }
+    if spec.get('builtin'):
+        base.update({
+            'installed': True, 'needs_env': False, 'missing': [], 'warnings': [],
+            'state': 'builtin', 'error': '', 'paths': {},
+        })
+        return base
+    cfg = resolve_config(eid)
+    chk = _check(cfg)
+    w = _worker(eid)
+    live_state = 'stopped'
+    live_error = ''
+    health = {}
+    if _alive(w):
+        h = _health(w['port'])
+        if h:
+            health = h
+            state = h.get('state')
+            live_state = 'loading' if state == 'loading' else ('ready' if state == 'ready' else 'error')
+            live_error = str(h.get('error') or '')
+        else:
+            live_state = w.get('state') or 'loading'
+            live_error = w.get('error') or ''
+    elif w.get('state') in ('error', 'stopped') and w.get('error'):
+        live_state = 'error'
+        live_error = w.get('error') or ''
+    if not chk['installed']:
+        state = 'needs_env' if chk['needs_env'] else 'missing'
+    else:
+        state = live_state
+    base.update({
+        'installed': chk['installed'], 'needs_env': chk['needs_env'],
+        'missing': chk['missing'], 'warnings': chk['warnings'],
+        'state': state, 'error': live_error,
+        'variant': cfg.get('variant') or '',
+        'device': cfg.get('device') or 'auto',
+        'qwen_emo': health.get('qwen_emo'),
+        'weights': {
+            'gpt': cfg.get('gpt_weights') or '',
+            'sovits': cfg.get('sovits_weights') or '',
+            'lora': cfg.get('lora_weights') or '',
+        },
+        'active_weights': {
+            'gpt': health.get('gpt_weights') or '',
+            'sovits': health.get('sovits_weights') or '',
+            'lora': health.get('lora_weights') or '',
+        },
+        'paths': {
+            'dir': cfg['base'], 'src': cfg['src'], 'models': cfg['models'],
+            'python': cfg['python'], 'venv': cfg['venv'], 'log': w.get('log') or '',
+        },
+    })
+    return base
+
+
+def all_status() -> list:
+    out = []
+    for spec in ENGINE_SPECS:
+        try:
+            out.append(status(spec['id']))
+        except Exception as e:  # noqa: BLE001
+            out.append({'id': spec['id'], 'name': spec['name'], 'state': 'error', 'error': str(e),
+                        'installed': False, 'missing': [], 'capabilities': spec.get('capabilities', {})})
+    return out
+
+
+def status_by_id() -> dict:
+    return {s['id']: s for s in all_status()}
+
+
+def stop_all_atexit() -> None:
+    stop_all()
+
+
+atexit.register(stop_all_atexit)

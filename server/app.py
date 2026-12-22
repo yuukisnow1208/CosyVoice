@@ -17,6 +17,7 @@ Run:  python server/app.py  (from repo root, inside the project venv)
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -51,7 +52,11 @@ for _stream in (sys.stdout, sys.stderr):
 
 from cosyvoice.cli.cosyvoice import AutoModel  # noqa: E402
 import engine as eng  # noqa: E402  # the torch/OpenVINO facade
+import engines as ext  # noqa: E402  # external local TTS engines (IndexTTS-2.5 / GPT-SoVITS V5)
+import engine_ops  # noqa: E402  # GPT-SoVITS training jobs + VoxCPM LoRA manifest validation
 import vc_segment  # noqa: E402  # silence-aware long-source splitter
+
+gsv_training = engine_ops.GsvTraining()
 
 MODEL_DIR_NAMES = ('Fun-CosyVoice3-0.5B-2512', 'Fun-CosyVoice3-0.5B')
 
@@ -136,11 +141,21 @@ async def _model_unavailable(_req: Request, exc: ModelUnavailable):
     )
 
 
+@app.exception_handler(ext.EngineUnavailable)
+async def _engine_unavailable(_req: Request, exc: ext.EngineUnavailable):
+    from fastapi.responses import JSONResponse
+    return JSONResponse(
+        status_code=503,
+        content={'detail': {'code': 'engine_unavailable', 'message': str(exc)}},
+    )
+
+
 model: AutoModel = None
 # The facade owns the model reference; `model` stays as a shorthand because the
 # rest of this file (and the ws loop) reads model.sample_rate and friends.
 engine = eng.Engine('torch')
 infer_lock = asyncio.Lock()  # the model is single-tenant
+local_engine = 'cosyvoice'  # active local TTS engine: cosyvoice | index25 | gsv5
 LAZY = os.environ.get('COSYVOICE_LAZY', '0') == '1'
 current_model_id = 'llm.rl.pt'
 
@@ -172,6 +187,7 @@ service_cfg = {
     'gen_defaults': {
         'stream': True, 'speed': 1.0, 'top_k': 25, 'flow_steps': 10,
         'max_ratio': 20, 'min_ratio': 2, 'sent_min_len': 18, 'text_frontend': True,
+        'sentence_pause': 0.0,
     },
 }
 
@@ -339,7 +355,8 @@ async def set_service(body: dict):
         if not isinstance(gd, dict):
             raise HTTPException(400, 'gen_defaults must be an object')
         base = service_cfg['gen_defaults']
-        for k in ('stream', 'speed', 'top_k', 'flow_steps', 'max_ratio', 'min_ratio', 'sent_min_len', 'text_frontend'):
+        for k in ('stream', 'speed', 'top_k', 'flow_steps', 'max_ratio', 'min_ratio',
+                  'sent_min_len', 'text_frontend', 'sentence_pause'):
             if k in gd:
                 base[k] = gd[k]
     save_service_cfg()
@@ -484,7 +501,7 @@ engine_explicit = False
 
 
 def load_settings() -> None:
-    global keep_mode, device_pref, auto_load, torch_fp16, engine_explicit
+    global keep_mode, device_pref, auto_load, torch_fp16, engine_explicit, local_engine
     try:
         with open(settings_path(), encoding='utf-8') as f:
             s = json.load(f)
@@ -497,6 +514,9 @@ def load_settings() -> None:
             engine_explicit = True
         torch_fp16 = bool(s.get('torch_fp16', False))
         auto_load = bool(s.get('auto_load', True))
+        le = s.get('local_engine')
+        if isinstance(le, str) and le in ext.SPEC_BY_ID:
+            local_engine = le
     except Exception:  # noqa: BLE001
         pass
 
@@ -513,6 +533,7 @@ def save_settings() -> None:
     existing['engine'] = engine.kind
     existing['torch_fp16'] = torch_fp16
     existing['auto_load'] = auto_load
+    existing['local_engine'] = local_engine
     with open(settings_path(), 'w', encoding='utf-8') as f:
         json.dump(existing, f)
 
@@ -745,6 +766,7 @@ def build_model() -> None:
     global model, current_model_id, resident
     if model is not None:
         return
+    ext.stop_all()  # only one heavy local engine may sit in VRAM at once
     if engine.is_ov:
         ov_dir = eng.ov_model_dir(MODEL_DIR)
         if not ov_dir:
@@ -790,9 +812,11 @@ def build_model() -> None:
 build_lock = threading.Lock()
 
 
-def _drop_model() -> None:
+def _drop_model(stop_ext: bool = False) -> None:
     """Release the loaded weights so the next build starts from a clean slate."""
     global model, resident
+    if stop_ext:
+        ext.stop_all()
     old = engine.model
     engine.model = None
     model = None
@@ -814,17 +838,19 @@ def switch_engine(kind: str) -> str:
         raise HTTPException(400, 'unknown engine: {}'.format(kind))
     if kind == engine.kind and model is not None:
         return kind
-    _drop_model()
+    _drop_model(stop_ext=True)
     engine.kind = kind
     save_settings()
-    build_model()
+    if local_engine == 'cosyvoice':
+        build_model()
     return kind
 
 
 def reload_engine() -> str:
     """Rebuild on the same engine (used when a load-time flag changes)."""
-    _drop_model()
-    build_model()
+    _drop_model(stop_ext=True)
+    if local_engine == 'cosyvoice':
+        build_model()
     return engine.kind
 
 
@@ -836,6 +862,27 @@ def get_model():
             if model is None:
                 build_model()
     return model
+
+
+def prepare_external(eid: str) -> None:
+    """Free CosyVoice VRAM, stop other workers and bring `eid` online."""
+    if eid not in ext.SPEC_BY_ID or eid == 'cosyvoice':
+        return
+    _drop_model(stop_ext=False)
+    ext.stop_others(eid)
+    ext.ensure_worker(eid)
+
+
+def resolve_engine(p: dict, v: dict = None) -> str:
+    """Pick the local engine for one request: explicit > voice > selected default."""
+    eid = (p or {}).get('engine') or ''
+    if not eid and v:
+        eid = v.get('engine') or ''
+    if not eid:
+        eid = local_engine
+    if eid not in ext.SPEC_BY_ID:
+        raise HTTPException(400, 'unknown local engine: {}'.format(eid))
+    return eid
 
 
 async def warm_model() -> None:
@@ -881,7 +928,9 @@ async def startup():
             and not MODEL_DIR and eng.ov_model_dir('')):
         engine.kind = 'ov-cpu'
         print('default engine: ov-cpu (no CUDA, no .pt weights, IR drop found)', flush=True)
-    if LAZY:
+    if local_engine != 'cosyvoice':
+        print('local engine selected:', local_engine, '(CosyVoice warm-up skipped)', flush=True)
+    elif LAZY:
         print('lazy mode: model will load on first use / explicit request', flush=True)
     else:
         # fire and forget: uvicorn binds and /api/health answers right away
@@ -971,6 +1020,11 @@ def get_synth_log():
 
 @app.get('/api/health')
 def health():
+    local_status = ext.status_by_id()
+    active_status = local_status.get(local_engine)
+    sample_rate = model.sample_rate if model else None
+    if local_engine != 'cosyvoice':
+        sample_rate = (active_status or {}).get('sample_rate') or ext.SPEC_BY_ID[local_engine]['sample_rate']
     return {
         'status': 'ok',
         'model': current_model_id if model is not None else 'not_loaded',
@@ -987,11 +1041,105 @@ def health():
         'device': engine.device if engine.is_ov else resolve_device(device_pref).type,
         'device_label': (engine.describe()['engine_label'] if engine.is_ov
                          else (device_backend_label() if resolve_device(device_pref).type == 'cuda' else 'CPU')),
-        'sample_rate': model.sample_rate if model else None,
+        'sample_rate': sample_rate,
         'resident': resident,
         'keep_mode': keep_mode,
+        'local_engine': local_engine,
+        'local_engines': local_status,
+        'local_engine_status': active_status,
         **engine.describe(),
     }
+
+
+@app.get('/api/engines')
+def get_engines():
+    return {'current': local_engine, 'engines': ext.all_status()}
+
+
+@app.get('/api/providers')
+def providers():
+    return ext.MANIFEST
+
+
+@app.post('/api/engines/reload')
+async def reload_external_engine(body: dict = None):
+    eid = (body or {}).get('id')
+    if eid not in ext.EXTERNAL_IDS:
+        raise HTTPException(400, 'id must be one of {}'.format(' | '.join(ext.EXTERNAL_IDS)))
+
+    def run():
+        st = ext.status(eid)
+        should_run = (
+            st.get('installed') and not st.get('needs_env')
+            and st.get('state') in ('ready', 'loading')
+        ) or (
+            local_engine == eid and st.get('installed') and not st.get('needs_env')
+            and st.get('state') in ('ready', 'loading', 'error')
+        )
+        ext.stop_worker(eid)
+        if should_run:
+            ext.ensure_worker(eid)
+
+    async with infer_lock:
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, run)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, str(e)[:500] or e.__class__.__name__)
+    return {'ok': True, 'engines': ext.status_by_id()}
+
+
+@app.post('/api/engines/gsv5/train')
+async def gsv5_train_start(body: dict = None):
+    payload = body or {}
+    try:
+        if not payload.get('dry_run'):
+            async with infer_lock:
+                _drop_model(stop_ext=True)
+                try:
+                    return gsv_training.start(payload)
+                except ValueError as e:
+                    raise HTTPException(400, str(e))
+                except RuntimeError as e:
+                    raise HTTPException(409, str(e))
+        try:
+            return gsv_training.start(payload)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, str(e)[:500] or e.__class__.__name__)
+
+
+@app.get('/api/engines/gsv5/train')
+def gsv5_train_latest():
+    return {'job': gsv_training.get()}
+
+
+@app.get('/api/engines/gsv5/train/{job_id}')
+def gsv5_train_get(job_id: str):
+    job = gsv_training.get(job_id)
+    if not job:
+        raise HTTPException(404, '训练任务不存在')
+    return job
+
+
+@app.post('/api/engines/gsv5/train/{job_id}/cancel')
+def gsv5_train_cancel(job_id: str):
+    job = gsv_training.cancel(job_id)
+    if not job:
+        raise HTTPException(404, '训练任务不存在')
+    return job
+
+
+@app.post('/api/engines/voxcpm/validate-manifest')
+def voxcpm_validate_manifest(body: dict = None):
+    try:
+        return engine_ops.validate_vox_manifest((body or {}).get('path'))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.get('/api/settings')
@@ -1011,20 +1159,40 @@ def get_settings():
         'ov_devices': eng.ov_devices(),
         'ov_model_dir': eng.ov_model_dir(MODEL_DIR),
         'torch_fp16': torch_fp16,
+        'local_engine': local_engine,
+        'local_engines': ext.status_by_id(),
         **engine.describe(),
     }
 
 
 @app.post('/api/settings')
 async def set_settings(body: dict):
-    global keep_mode, auto_load
+    global keep_mode, auto_load, local_engine, warmup
     if 'auto_load' in body:
         auto_load = bool(body['auto_load'])
         save_settings()
     mode = body.get('keep_mode')
     device = body.get('device')
     wanted_engine = body.get('engine')
+    wanted_local = body.get('local_engine')
     async with infer_lock:
+        if wanted_local is not None:
+            if wanted_local not in ext.SPEC_BY_ID:
+                raise HTTPException(400, 'local_engine must be one of {}'.format(
+                    ' | '.join(ext.SPEC_BY_ID)))
+            if wanted_local != local_engine:
+                if wanted_local == 'cosyvoice':
+                    ext.stop_all()
+                    local_engine = 'cosyvoice'
+                    warmup.update({'state': 'idle', 'error': '', 'secs': 0.0, 't0': 0.0})
+                    save_settings()
+                    if auto_load and not LAZY and model is None:
+                        asyncio.get_running_loop().create_task(warm_model())
+                else:
+                    await asyncio.get_running_loop().run_in_executor(None, _drop_model, False)
+                    await asyncio.get_running_loop().run_in_executor(None, ext.stop_others, wanted_local)
+                    local_engine = wanted_local
+                    save_settings()
         if wanted_engine is not None:
             if wanted_engine not in eng.ENGINE_KINDS:
                 raise HTTPException(400, 'engine must be one of {}'.format(
@@ -1036,7 +1204,7 @@ async def set_settings(body: dict):
             if new_fp16 != torch_fp16:
                 torch_fp16 = new_fp16
                 save_settings()
-                if engine.kind == 'torch':
+                if engine.kind == 'torch' and model is not None:
                     await asyncio.get_running_loop().run_in_executor(None, reload_engine)
         if mode is not None:
             if mode not in ('always', 'idle', 'on_use'):
@@ -1061,6 +1229,7 @@ async def set_settings(body: dict):
             await asyncio.get_running_loop().run_in_executor(None, apply_device, device)
     return {'keep_mode': keep_mode, 'resident': resident, 'device': device_pref,
             'active_device': engine.device if engine.is_ov else resolve_device(device_pref).type,
+            'local_engine': local_engine, 'local_engines': ext.status_by_id(),
             **engine.describe()}
 
 
@@ -1097,12 +1266,43 @@ async def switch_model(body: dict):
     return {'current': current_model_id}
 
 
+def _sanitize_bindings(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for provider in ('volc', 'ali', 'minimax'):
+        item = raw.get(provider)
+        if not isinstance(item, dict):
+            continue
+        vid = item.get('id')
+        if not isinstance(vid, str) or not vid.strip():
+            continue
+        entry = {'id': vid.strip()[:256]}
+        if provider == 'ali':
+            model = item.get('model')
+            if isinstance(model, str) and re.match(r'^qwen-audio-3\.[01]-tts-(flash|plus)$', model):
+                entry['model'] = model
+        out[provider] = entry
+    return out
+
+
 @app.get('/api/voices')
 def voices():
     return [{'id': v['id'], 'name': v['name'], 'tags': v.get('tags', []), 'cat': v.get('cat', 'user'),
              'hue': v.get('hue', 24), 'art': v.get('art', 'bars'), 'duration': v.get('duration', 0),
              'plays': v.get('plays', ''), 'favorite': bool(v.get('favorite')), 'source': v['source'],
-             'origin': v.get('origin')}
+             'origin': v.get('origin'), 'engine': v.get('engine') or 'cosyvoice',
+             'prompt_lang': v.get('prompt_lang') or 'auto',
+             'prompt_text': v.get('prompt_text') or '',
+             'bindings': _sanitize_bindings(v.get('bindings')),
+             'has_prompt_text': bool((v.get('prompt_text') or '').strip()),
+             'source_duration': round(float(v.get('source_duration') or v.get('duration') or 0), 2),
+             'source_sample_rate': int(v.get('source_sample_rate') or v.get('stored_rate') or 24000),
+             'stored_rate': int(v.get('stored_rate') or 24000),
+             'resampled': bool(v.get('resampled')) or (
+                 bool(v.get('source_sample_rate')) and int(v.get('source_sample_rate')) != int(v.get('stored_rate') or 24000)),
+             'truncated': bool(v.get('truncated')) or (
+                 float(v.get('source_duration') or 0) > float(v.get('duration') or 0) + 0.05)}
             for v in load_registry()]
 
 
@@ -1189,6 +1389,26 @@ def _sentence_pause_sec(prev_text: str, index: int = 0, seed: int = 0) -> float:
     return round(base + jitter, 3)
 
 
+def _sentence_gap_sec(engine_id: str, prev_text: str, index: int, seed: int, p: dict) -> float:
+    """Inter-sentence pause for one engine/request.
+
+    An explicit unified pause (sentence_pause > 0) wins; otherwise engines with
+    a native pause knob reuse it, and the rest keep the punctuation heuristic.
+    """
+    pause = float(p.get('sentence_pause') or 0.0)
+    if pause > 0:
+        return max(0.05, min(3.0, pause))
+    if engine_id == 'index25':
+        ms = int(p.get('interval_silence') or 0)
+        if ms > 0:
+            return max(0.05, min(3.0, ms / 1000.0))
+    elif engine_id == 'gsv5':
+        fi = float(p.get('fragment_interval') or 0.0)
+        if fi > 0:
+            return max(0.05, min(3.0, fi))
+    return _sentence_pause_sec(prev_text, index, seed)
+
+
 def _trim_edge_silence(speech: torch.Tensor, sample_rate: int, trim_head: bool, trim_tail: bool) -> torch.Tensor:
     """Trim model padding only on synthetic seam edges, keeping a few ms of pad."""
     if speech.shape[1] <= 0:
@@ -1243,7 +1463,30 @@ def install_param_hooks() -> None:
     engine.set_params(**current_params)
 
 
-def build_gen(text: str, v: dict, p: dict):
+_CV_LANG_INSTRUCT = {
+    'zh': '请用中文表达。',
+    'en': '请用英语表达。',
+    'ja': '请用日语表达。',
+    'ko': '请用韩语表达。',
+    'de': '请用德语表达。',
+    'es': '请用西班牙语表达。',
+    'fr': '请用法语表达。',
+    'it': '请用意大利语表达。',
+    'ru': '请用俄语表达。',
+}
+
+_CV_TAG_TOKENS = {
+    'breath', 'laughter', 'sigh', 'cough', 'noise', 'lipsmack',
+    'clucking', 'accent', 'quick_breath', 'hissing', 'vocalized-noise', 'mn',
+}
+_PRON_BRACKET_RE = re.compile(r'\[([^\[\]]{1,16})\]')
+
+
+def _cosy_has_pronunciation(text: str) -> bool:
+    return any(m.group(1) not in _CV_TAG_TOKENS for m in _PRON_BRACKET_RE.finditer(text or ''))
+
+
+def _build_gen_cosyvoice(text: str, v: dict, p: dict):
     """Yield ``(kind, index, total, sentence, speech)`` items for one request.
 
     ``kind == 'speech'`` carries a synthesized sentence; ``kind == 'gap'`` is
@@ -1254,6 +1497,14 @@ def build_gen(text: str, v: dict, p: dict):
     """
     if len(text) > MAX_TEXT_LEN:
         raise HTTPException(400, 'text too long (max {} chars)'.format(MAX_TEXT_LEN))
+    spec = ext.SPEC_BY_ID.get('cosyvoice') or {}
+    if not (v.get('prompt_text') or '').strip():
+        raise HTTPException(400, 'CosyVoice3 缺少参考文本，请在声音克隆时填写样本文本')
+    max_sec = int(spec.get('prompt_max_seconds') or 30)
+    duration = float(v.get('duration') or 0)
+    if duration > max_sec + 0.05:
+        raise HTTPException(400, '参考音频 {} 秒，超过 {} 上限 {} 秒'.format(
+            round(duration, 1), spec.get('name') or 'CosyVoice3', max_sec))
     prompt_wav = os.path.join(v['dir'], 'prompt.wav')
     # The engine stores the flow step count on the object itself, so a plain
     # dict write would not reach it — push the request params through the facade.
@@ -1262,14 +1513,24 @@ def build_gen(text: str, v: dict, p: dict):
         torch.manual_seed(p.get('seed', 0))
     prompt_text = '{}{}{}'.format(SYS_PROMPT, EOP, v.get('prompt_text', ''))
     text_frontend = bool(p.get('text_frontend', True))
-    instruct = '{} {}{}'.format(SYS_PROMPT, p['instruct'], EOP) if p.get('instruct') else ''
+    instruct_parts = []
+    raw_instruct = str(p.get('instruct') or '').strip()
+    if raw_instruct:
+        instruct_parts.append(raw_instruct)
+    lang_phrase = _CV_LANG_INSTRUCT.get(str(p.get('lang') or 'auto').lower(), '')
+    if lang_phrase and lang_phrase not in raw_instruct:
+        instruct_parts.append(lang_phrase)
+    instruct = '{} {}{}'.format(SYS_PROMPT, ' '.join(instruct_parts), EOP) if instruct_parts else ''
     sentences = split_sentences(text, p.get('sent_min_len', 18))
     total = len(sentences)
     sample_rate = model.sample_rate
     for index, sent in enumerate(sentences):
+        # Pronunciation tokens must reach the tokenizer untouched, so skip
+        # normalisation for sentences that carry them.
+        sent_frontend = text_frontend and not _cosy_has_pronunciation(sent)
         parts = [part for part in engine.synth(
             sent, prompt_text, prompt_wav, instruct=instruct,
-            speed=p.get('speed', 1.0), text_frontend=text_frontend,
+            speed=p.get('speed', 1.0), text_frontend=sent_frontend,
         ) if part is not None and part.shape[1] > 0]
         if not parts:
             raise RuntimeError('模型没有返回音频')
@@ -1284,8 +1545,159 @@ def build_gen(text: str, v: dict, p: dict):
         yield ('speech', index, total, sent, speech)
         if index + 1 < total:
             gap_samples = max(1, int(round(
-                _sentence_pause_sec(sent, index, p.get('seed', 0)) * sample_rate)))
+                _sentence_gap_sec('cosyvoice', sent, index, p.get('seed', 0), p) * sample_rate)))
             yield ('gap', index, total, sent, speech.new_zeros((speech.shape[0], gap_samples)))
+
+
+
+def _emo_vector(val):
+    if val is None or val == '':
+        return None
+    if isinstance(val, str):
+        try:
+            val = json.loads(val)
+        except Exception:  # noqa: BLE001
+            val = [x for x in val.replace(';', ',').split(',') if x.strip() != '']
+    if not isinstance(val, (list, tuple)) or len(val) < 8:
+        return None
+    try:
+        arr = [max(0.0, min(1.0, float(val[i]))) for i in range(8)]
+    except (TypeError, ValueError):
+        return None
+    return arr if any(x > 0.0 for x in arr) else None
+
+
+def _resolve_worker_payload(spec: dict, p: dict, v: dict, cfg: dict) -> dict:
+    out = {}
+    fields = (spec.get('worker_payload') or {}).get('fields') or {}
+    if not isinstance(fields, dict):
+        return out
+    for key, rule in fields.items():
+        if not isinstance(rule, dict):
+            continue
+        if 'const' in rule:
+            out[key] = rule['const']
+            continue
+        raw = rule.get('from') or ''
+        val = None
+        if raw.startswith('p.'):
+            val = p.get(raw[2:])
+        elif raw.startswith('v.'):
+            val = v.get(raw[2:])
+        elif raw.startswith('cfg.'):
+            val = cfg.get(raw[4:])
+        if val is None:
+            if rule.get('nullable'):
+                out[key] = None
+                continue
+            val = rule.get('default')
+        kind = rule.get('type')
+        try:
+            if kind == 'bool':
+                val = bool(val)
+            elif kind == 'int' and val is not None:
+                val = int(val)
+            elif kind == 'float' and val is not None:
+                val = float(val)
+        except (TypeError, ValueError):
+            pass
+        out[key] = val
+    return out
+
+
+def _external_no_ref(eid: str, p: dict) -> bool:
+    """VoxCPM2 can synthesize without a reference clip in design/basic modes."""
+    return eid == 'voxcpm' and (p.get('mode') or 'clone') in ('design', 'basic')
+
+
+def _external_no_ref_voice(p: dict) -> dict:
+    design = (p.get('mode') or '') == 'design'
+    return {
+        'id': '',
+        'name': 'VoxCPM2 · 声音设计' if design else 'VoxCPM2 · 基础 TTS',
+        'dir': '',
+        'prompt_text': '',
+        'prompt_lang': 'auto',
+        'engine': 'voxcpm',
+        'source': 'user',
+    }
+
+
+def _build_gen_external(text: str, v: dict, p: dict, eid: str):
+    """Same yield contract as the CosyVoice generator, backed by a worker engine."""
+    if len(text) > MAX_TEXT_LEN:
+        raise HTTPException(400, 'text too long (max {} chars)'.format(MAX_TEXT_LEN))
+    spec = ext.SPEC_BY_ID[eid]
+    no_ref = _external_no_ref(eid, p)
+    mode = (p.get('mode') or 'clone') if eid == 'voxcpm' else ''
+    prompt_wav = ''
+    prompt_text = ''
+    if no_ref:
+        if mode == 'design' and not str(p.get('style') or '').strip():
+            raise HTTPException(400, '声音设计需要填写风格或音色描述')
+    else:
+        prompt_wav = os.path.join(v['dir'], 'prompt.wav')
+        if not os.path.isfile(prompt_wav):
+            raise HTTPException(400, '音色缺少参考音频文件')
+        prompt_text = (v.get('prompt_text') or '').strip()
+        if spec.get('requires_prompt_text') and not prompt_text:
+            raise HTTPException(400, '{} 需要参考文本，请在声音克隆时填写样本文本'.format(spec['name']))
+        if mode == 'ultimate' and not prompt_text:
+            raise HTTPException(400, '极致克隆需要参考文本，请在声音克隆时填写样本文本')
+        max_sec = int(spec.get('prompt_max_seconds') or 15)
+        duration = float(v.get('duration') or 0)
+        if duration > max_sec + 0.05:
+            raise HTTPException(400, '参考音频 {} 秒，超过 {} 上限 {} 秒'.format(
+                round(duration, 1), spec.get('name') or eid, max_sec))
+    emo_audio = str(p.get('emo_audio_prompt') or '').strip()
+    if emo_audio and not os.path.isfile(emo_audio):
+        raise HTTPException(400, '情感参考音频文件不存在')
+    if eid == 'gsv5':
+        for aux_path in p.get('aux_ref_audio_paths') or []:
+            if not os.path.isfile(aux_path):
+                raise HTTPException(400, '附加参考音频文件不存在')
+    prompt_lang = p.get('prompt_lang') or v.get('prompt_lang') or 'auto'
+    sentences = split_sentences(text, p.get('sent_min_len', 18))
+    total = len(sentences)
+    if not total:
+        raise HTTPException(400, 'text is empty')
+    seed = int(p.get('seed', 0) or 0)
+    sr = None
+    cfg = ext.resolve_config(eid)
+    for index, sent in enumerate(sentences):
+        payload = {
+            'text': sent,
+            'prompt_lang': prompt_lang,
+            'seed': seed,
+        }
+        if not no_ref:
+            payload['spk_audio_prompt'] = prompt_wav
+            payload['ref_audio_path'] = prompt_wav
+            payload['prompt_text'] = prompt_text if mode in ('clone', 'ultimate', '') else ''
+        payload.update(_resolve_worker_payload(spec, p, v, cfg))
+        speech, rsr = ext.synth_sentence(eid, payload)
+        if sr is None:
+            sr = int(rsr)
+        elif int(rsr) != sr:
+            speech = torchaudio.functional.resample(speech, int(rsr), sr)
+        if total > 1:
+            speech = _trim_edge_silence(speech, sr, trim_head=index > 0, trim_tail=index + 1 < total)
+            _fade_edges(speech, sr, fade_in=index > 0, fade_out=index + 1 < total)
+        yield ('speech', index, total, sent, speech)
+        if index + 1 < total:
+            gap_samples = max(1, int(round(
+                _sentence_gap_sec(eid, sent, index, seed, p) * sr)))
+            yield ('gap', index, total, sent, speech.new_zeros((speech.shape[0], gap_samples)))
+
+
+def build_gen(text: str, v: dict, p: dict):
+    """Dispatch to CosyVoice or the selected external local engine."""
+    eid = p.get('engine') or (v.get('engine') if v else '') or 'cosyvoice'
+    if eid not in ext.SPEC_BY_ID:
+        eid = 'cosyvoice'
+    if not ext.SPEC_BY_ID[eid].get('builtin'):
+        return _build_gen_external(text, v, p, eid)
+    return _build_gen_cosyvoice(text, v, p)
 
 
 def to_pcm16(t: torch.Tensor) -> bytes:
@@ -1293,21 +1705,87 @@ def to_pcm16(t: torch.Tensor) -> bytes:
     return (x * 32767).astype(np.int16).tobytes()
 
 
+def _as_bool(val, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, str):
+        return val.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(val)
+
+
 def _parse_params(req: dict) -> dict:
     gd = service_cfg['gen_defaults']
+
+    def _num(key, default, lo, hi):
+        raw = req.get(key)
+        if raw is None or raw == '':
+            raw = default
+        return max(lo, min(hi, float(raw)))
+
     try:
-        return {
+        params = {
             'speed': float(req.get('speed', gd['speed'])),
-            'seed': int(req.get('seed', 0)),
+            'seed': int(req.get('seed', 0) or 0),
             'instruct': str(req.get('instruct', '') or ''),
-            'text_frontend': bool(req.get('text_frontend', gd['text_frontend'])),
-            'sent_min_len': int(req.get('sent_min_len', gd['sent_min_len'])),
-            'stream': bool(req.get('stream', gd['stream'])),
+            'text_frontend': _as_bool(req.get('text_frontend'), gd['text_frontend'])
+            if 'text_frontend' in req else bool(gd['text_frontend']),
+            'sent_min_len': max(4, min(80, int(req.get('sent_min_len', gd['sent_min_len'])))),
+            'sentence_pause': _num('sentence_pause', gd.get('sentence_pause', 0.0), 0.0, 3.0),
+            'timestamps': _as_bool(req.get('timestamps'), False),
+            'stream': _as_bool(req.get('stream'), gd['stream']) if 'stream' in req else bool(gd['stream']),
             'top_k': max(1, min(100, int(req.get('top_k', gd['top_k'])))),
             'flow_steps': max(2, min(40, int(req.get('flow_steps', gd['flow_steps'])))),
             'max_ratio': max(2, min(60, int(req.get('max_ratio', gd['max_ratio'])))),
             'min_ratio': max(1, min(20, int(req.get('min_ratio', gd['min_ratio'])))),
+            'engine': str(req.get('engine') or '').strip(),
+            'lang': str(req.get('lang') or req.get('text_lang') or 'auto').strip().lower(),
+            'prompt_lang': str(req.get('prompt_lang') or '').strip().lower(),
+            'duration_factor': _num('duration_factor', 1.0, 0.5, 2.0),
+            'emo_alpha': _num('emo_alpha', 1.0, 0.0, 1.0),
+            'emo_vector': _emo_vector(req.get('emo_vector')),
+            'use_emo_text': _as_bool(req.get('use_emo_text'), False),
+            'emo_text': str(req.get('emo_text') or ''),
+            'emo_audio_prompt': str(req.get('emo_audio_prompt') or '').strip(),
+            'max_text_tokens_per_segment': int(_num('max_text_tokens_per_segment', 120, 40, 220)),
+            'interval_silence': int(_num('interval_silence', 0, 0, 2000)),
+            'variant': str(req.get('variant') or '').strip(),
+            'sample_steps': None,
+            'cfg_rate': None,
+            'top_p': _num('top_p', 1.0, 0.05, 1.0),
+            'temperature': _num('temperature', 1.0, 0.05, 2.0),
+            'repetition_penalty': _num('repetition_penalty', 1.35, 0.5, 3.0),
+            'cfg_value': _num('cfg_value', 2.0, 0.5, 4.0),
+            'inference_timesteps': int(_num('inference_timesteps', 10, 2, 64)),
+            'mode': str(req.get('mode') or 'clone').strip().lower(),
+            'style': str(req.get('style') or '')[:300],
+            'normalize': _as_bool(req.get('normalize'), False),
+            'retry_badcase': _as_bool(req.get('retry_badcase'), True),
+            'text_split_method': str(req.get('text_split_method') or 'cut1').strip(),
+            'fragment_interval': _num('fragment_interval', 0.0, 0.0, 1.0),
+            'aux_ref_audio_paths': [],
         }
+        aux_raw = req.get('aux_ref_audio_paths')
+        if isinstance(aux_raw, str):
+            aux_raw = [aux_raw]
+        if isinstance(aux_raw, (list, tuple)):
+            params['aux_ref_audio_paths'] = [
+                str(x).strip() for x in aux_raw if isinstance(x, str) and str(x).strip()
+            ][:5]
+        if params['mode'] not in ('clone', 'design', 'ultimate', 'basic'):
+            params['mode'] = 'clone'
+        if params['prompt_lang'] and params['prompt_lang'] not in (
+            'auto', 'zh', 'en', 'ja', 'ko', 'yue', 'es', 'ar', 'de', 'fr', 'it', 'ru',
+        ):
+            params['prompt_lang'] = ''
+        if params['lang'] not in ('auto', 'zh', 'en', 'ja', 'ko', 'de', 'es', 'fr', 'it', 'ru'):
+            params['lang'] = 'auto'
+        if params['text_split_method'] not in ('cut0', 'cut1', 'cut2', 'cut3', 'cut4', 'cut5'):
+            params['text_split_method'] = 'cut1'
+        if req.get('sample_steps') not in (None, '', 0, '0'):
+            params['sample_steps'] = max(4, min(64, int(req['sample_steps'])))
+        if req.get('cfg_rate') not in (None, ''):
+            params['cfg_rate'] = max(0.0, min(3.0, float(req['cfg_rate'])))
+        return params
     except (TypeError, ValueError):
         raise HTTPException(400, 'invalid generation params')
 
@@ -1460,6 +1938,16 @@ async def _ws_vc(ws: WebSocket, ws_ip: str, req: dict) -> None:
 async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed: int = 0, instruct: str = '',
                    text_frontend: bool = None, sent_min_len: int = None, top_k: int = None,
                    flow_steps: int = None, max_ratio: int = None, min_ratio: int = None,
+                   engine: str = '', lang: str = '', text_lang: str = '', prompt_lang: str = '',
+                   duration_factor: float = None, emo_alpha: float = None, emo_vector: str = '',
+                   use_emo_text: bool = None, emo_text: str = '', variant: str = '',
+                   sample_steps: int = None, cfg_rate: float = None, top_p: float = None,
+                   temperature: float = None, repetition_penalty: float = None,
+                   mode: str = '', style: str = '', normalize: bool = None,
+                   retry_badcase: bool = None, emo_audio_prompt: str = '',
+                   max_text_tokens_per_segment: int = None, interval_silence: int = None,
+                   cfg_value: float = None, inference_timesteps: int = None,
+                   text_split_method: str = '', fragment_interval: float = None,
                    request: Request = None):
     # The switch is the *external* endpoint switch: the desktop app talks to this
     # same server over loopback and must keep working when the port is closed to
@@ -1467,25 +1955,52 @@ async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed
     ip = request.client.host if request and request.client else '?'
     if not service_cfg['tts_enabled'] and not is_local_ip(ip):
         raise HTTPException(409, '对外合成接口已停用')
-    wanted = voice_id or service_cfg['default_voice_id']
-    try:
-        v = find_voice(wanted) if wanted else resolve_voice('')
-    except HTTPException:
-        if voice_id:
-            raise  # the caller named this voice; a 404 is the honest answer
-        v = resolve_voice('')  # the stored default points at a removed preset
-    entry = log_synth_start(ip, v['name'], text)
-    p = _parse_params({k: val for k, val in {
+    raw = {
         'speed': speed, 'instruct': instruct, 'text_frontend': text_frontend,
         'sent_min_len': sent_min_len, 'top_k': top_k, 'flow_steps': flow_steps,
-        'max_ratio': max_ratio, 'min_ratio': min_ratio, 'seed': seed}.items() if val is not None})
+        'max_ratio': max_ratio, 'min_ratio': min_ratio, 'seed': seed, 'engine': engine,
+        'lang': lang or text_lang, 'prompt_lang': prompt_lang, 'duration_factor': duration_factor,
+        'emo_alpha': emo_alpha, 'emo_vector': emo_vector, 'use_emo_text': use_emo_text,
+        'emo_text': emo_text, 'variant': variant, 'sample_steps': sample_steps,
+        'cfg_rate': cfg_rate, 'top_p': top_p, 'temperature': temperature,
+        'repetition_penalty': repetition_penalty, 'mode': mode, 'style': style,
+        'normalize': normalize, 'retry_badcase': retry_badcase,
+        'emo_audio_prompt': emo_audio_prompt,
+        'max_text_tokens_per_segment': max_text_tokens_per_segment,
+        'interval_silence': interval_silence, 'cfg_value': cfg_value,
+        'inference_timesteps': inference_timesteps,
+        'text_split_method': text_split_method, 'fragment_interval': fragment_interval,
+    }
+    p = _parse_params({k: val for k, val in raw.items()
+                       if val is not None and not (k in ('engine', 'mode', 'style',
+                                                         'text_split_method') and val == '')})
+    if _external_no_ref(str(p.get('engine') or '').lower(), p):
+        v = _external_no_ref_voice(p)
+    else:
+        wanted = voice_id or service_cfg['default_voice_id']
+        try:
+            v = find_voice(wanted) if wanted else resolve_voice('')
+        except HTTPException:
+            if voice_id:
+                raise  # the caller named this voice; a 404 is the honest answer
+            v = resolve_voice('')  # the stored default points at a removed preset
+    entry = log_synth_start(ip, v['name'], text)
+    eid = resolve_engine(p, v)
+    p['engine'] = eid
     chunks = []
+    sr_box = {'sr': ext.SPEC_BY_ID[eid]['sample_rate']}
 
     def run():
         global last_used
         last_used = time.time()
-        get_model()
-        ensure_resident()
+        if eid == 'cosyvoice':
+            get_model()
+            ensure_resident()
+            sr_box['sr'] = model.sample_rate
+        else:
+            prepare_external(eid)
+            h = ext.worker_health(eid)
+            sr_box['sr'] = int(h.get('sample_rate') or ext.SPEC_BY_ID[eid]['sample_rate'])
         for _kind, _index, _total, _sent, speech in build_gen(text, v, p):
             chunks.append(speech)
         last_used = time.time()
@@ -1493,20 +2008,161 @@ async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed
     try:
         async with infer_lock:
             await asyncio.get_running_loop().run_in_executor(None, run)
-        entry['duration'] = round(sum(c.shape[1] for c in chunks) / model.sample_rate, 2)
+        sr = int(sr_box['sr'])
+        entry['duration'] = round(sum(c.shape[1] for c in chunks) / sr, 2)
         entry['ok'] = True
     except Exception:
         entry['ok'] = False
         raise
+    sr = int(sr_box['sr'])
     speech = torch.cat(chunks, dim=1)
     import io
     buf = io.BytesIO()
-    torchaudio.save(buf, speech, model.sample_rate, format='wav')
+    torchaudio.save(buf, speech, sr, format='wav')
     from fastapi.responses import Response
     return Response(
         content=buf.getvalue(),
         media_type='audio/wav',
-        headers={'X-Duration': str(speech.shape[1] / model.sample_rate)},
+        headers={'X-Duration': str(speech.shape[1] / sr)},
+    )
+
+
+@app.post('/api/tts/stream')
+async def tts_stream(request: Request, format: str = 'pcm'):
+    """Progressive audio over HTTP: raw PCM16 (default) or streamed WAV.
+
+    Body is the same JSON object WS clients send for ``type='tts'``. Each
+    sentence is yielded as soon as the engine finishes it; response headers
+    describe the PCM format so clients need no out-of-band conventions.
+    """
+    from fastapi.responses import StreamingResponse
+    import struct
+
+    ip = request.client.host if request.client else '?'
+    if not service_cfg['tts_enabled'] and not is_local_ip(ip):
+        raise HTTPException(409, '对外合成接口已停用')
+    try:
+        req = await request.json()
+    except Exception:
+        raise HTTPException(400, 'invalid json body')
+    if not isinstance(req, dict):
+        raise HTTPException(400, 'invalid json body')
+    fmt = (format or 'pcm').strip().lower()
+    if fmt not in ('pcm', 'wav'):
+        raise HTTPException(400, 'format must be pcm or wav')
+    text = str(req.get('text') or '').strip()
+    if not text:
+        raise HTTPException(400, 'text is empty')
+    p = _parse_params(req)
+    if _external_no_ref(str(p.get('engine') or '').lower(), p):
+        v = _external_no_ref_voice(p)
+    else:
+        asked = str(req.get('voice_id') or '').strip()
+        vid = asked or service_cfg['default_voice_id']
+        try:
+            v = find_voice(vid) if vid else resolve_voice('')
+        except HTTPException:
+            if asked:
+                raise
+            v = resolve_voice('')
+    eid = resolve_engine(p, v)
+    p['engine'] = eid
+    p['stream'] = True
+    spec_sr = int(ext.SPEC_BY_ID[eid].get('sample_rate') or 24000)
+    hint_sr = spec_sr
+    try:
+        if eid == 'cosyvoice' and model is not None:
+            hint_sr = int(model.sample_rate)
+        elif eid != 'cosyvoice':
+            hint_sr = int(ext.worker_health(eid).get('sample_rate') or spec_sr)
+    except Exception:  # noqa: BLE001
+        hint_sr = spec_sr
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    DONE = object()
+
+    def worker():
+        global last_used
+        entry = None
+        try:
+            last_used = time.time()
+            if eid == 'cosyvoice':
+                get_model()
+                ensure_resident()
+                current_params['top_k'] = p['top_k']
+                current_params['flow_steps'] = p['flow_steps']
+                current_params['max_ratio'] = p['max_ratio']
+                current_params['min_ratio'] = p['min_ratio']
+            else:
+                prepare_external(eid)
+            entry = log_synth_start(ip, v['name'], text)
+            sr = spec_sr
+            if eid == 'cosyvoice' and model is not None:
+                sr = int(model.sample_rate)
+            elif eid != 'cosyvoice':
+                h = ext.worker_health(eid)
+                sr = int(h.get('sample_rate') or spec_sr)
+            loop.call_soon_threadsafe(queue.put_nowait, ('meta', sr))
+            total = 0
+            t_start = time.time()
+            for kind, index, total_n, _sent, speech in build_gen(text, v, p):
+                total += int(speech.shape[1])
+                loop.call_soon_threadsafe(queue.put_nowait, to_pcm16(speech))
+            duration = round(total / sr, 2) if sr else 0
+            if entry is not None:
+                entry['duration'] = duration
+                entry['ok'] = True
+            last_used = time.time()
+        except Exception as e:  # noqa: BLE001
+            if entry is not None:
+                entry['ok'] = False
+            loop.call_soon_threadsafe(queue.put_nowait, ('error', str(e)))
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, DONE)
+
+    def wav_header(sr: int) -> bytes:
+        return (
+            b'RIFF' + struct.pack('<I', 0xFFFFFFFF) + b'WAVE'
+            + b'fmt ' + struct.pack('<IHHIIHH', 16, 1, 1, sr, sr * 2, 2, 16)
+            + b'data' + struct.pack('<I', 0xFFFFFFFF)
+        )
+
+    async def stream_body():
+        await infer_lock.acquire()
+        fut = loop.run_in_executor(None, worker)
+        try:
+            actual_sr = spec_sr
+            while True:
+                item = await queue.get()
+                if item is DONE:
+                    break
+                if isinstance(item, tuple) and item and item[0] == 'meta':
+                    actual_sr = int(item[1] or spec_sr)
+                    if fmt == 'wav':
+                        yield wav_header(actual_sr)
+                    continue
+                if isinstance(item, (bytes, bytearray)):
+                    yield bytes(item)
+                elif isinstance(item, tuple) and item and item[0] == 'error':
+                    raise RuntimeError(item[1])
+        finally:
+            try:
+                await fut
+            finally:
+                infer_lock.release()
+
+    headers = {
+        'X-Sample-Rate': str(hint_sr),
+        'X-Channels': '1',
+        'X-Bits': '16',
+        'X-Audio-Format': 'wav_pcm_s16le' if fmt == 'wav' else 'pcm_s16le',
+        'Cache-Control': 'no-store',
+    }
+    return StreamingResponse(
+        stream_body(),
+        media_type='audio/wav' if fmt == 'wav' else 'audio/L16',
+        headers=headers,
     )
 
 
@@ -1538,13 +2194,25 @@ async def ws_stream(ws: WebSocket):
             vid = asked or service_cfg['default_voice_id']
             text = req.get('text', '')
             p = _parse_params(req)
+            if _external_no_ref(str(p.get('engine') or '').lower(), p):
+                v = _external_no_ref_voice(p)
+            else:
+                try:
+                    v = find_voice(vid) if vid else resolve_voice('')
+                except HTTPException:
+                    if asked:
+                        await ws.send_json({'type': 'error', 'message': 'voice not found'})
+                        continue
+                    v = resolve_voice('')  # stale default: speak with whatever is left
+
             try:
-                v = find_voice(vid) if vid else resolve_voice('')
-            except HTTPException:
-                if asked:
-                    await ws.send_json({'type': 'error', 'message': 'voice not found'})
-                    continue
-                v = resolve_voice('')  # stale default: speak with whatever is left
+                eid = resolve_engine(p, v)
+            except HTTPException as e:
+                msg = e.detail if isinstance(e.detail, str) else str(e.detail)
+                await ws.send_json({'type': 'error', 'message': msg})
+                continue
+            p = dict(p)
+            p['engine'] = eid
 
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue = asyncio.Queue()
@@ -1555,16 +2223,26 @@ async def ws_stream(ws: WebSocket):
                 entry = None
                 try:
                     last_used = time.time()
-                    get_model()
-                    ensure_resident()
+                    if eid == 'cosyvoice':
+                        get_model()
+                        ensure_resident()
+                    else:
+                        prepare_external(eid)
                     entry = log_synth_start(ws_ip, v['name'], text)
-                    # per-request model params under the infer lock
-                    current_params['top_k'] = p['top_k']
-                    current_params['flow_steps'] = p['flow_steps']
-                    current_params['max_ratio'] = p['max_ratio']
-                    current_params['min_ratio'] = p['min_ratio']
+                    if eid == 'cosyvoice':
+                        # per-request model params under the infer lock
+                        current_params['top_k'] = p['top_k']
+                        current_params['flow_steps'] = p['flow_steps']
+                        current_params['max_ratio'] = p['max_ratio']
+                        current_params['min_ratio'] = p['min_ratio']
+                        sr = model.sample_rate
+                    else:
+                        h = ext.worker_health(eid)
+                        sr = int(h.get('sample_rate') or ext.SPEC_BY_ID[eid]['sample_rate'])
                     total = 0
-                    sr = model.sample_rate
+                    cursor = 0
+                    timeline = []
+                    want_ts = bool(p.get('timestamps'))
                     t_start = time.time()
                     first_ms = None
                     pending = []
@@ -1576,16 +2254,29 @@ async def ws_stream(ws: WebSocket):
                     total_sents = max(1, len(split_sentences(text, p['sent_min_len'])))
                     loop.call_soon_threadsafe(queue.put_nowait, {
                         'type': 'start', 'sample_rate': sr, 'sentences': total_sents,
+                        'channels': 1, 'bits': 16, 'format': 'pcm_s16le',
                     })
                     for kind, index, total_n, _sent, speech in build_gen(text, v, p):
                         pcm = to_pcm16(speech)
-                        total += speech.shape[1]
+                        n = int(speech.shape[1])
+                        total += n
+                        stamp = None
+                        if kind == 'speech' and want_ts:
+                            stamp = {
+                                'index': index, 'text': _sent,
+                                'start': round(cursor / sr, 3),
+                                'end': round((cursor + n) / sr, 3),
+                            }
+                            timeline.append(stamp)
                         if kind == 'speech' and first_ms is None:
                             first_ms = round((time.time() - t_start) * 1000)
                         if p['stream']:
                             loop.call_soon_threadsafe(queue.put_nowait, pcm)
+                            if stamp is not None:
+                                loop.call_soon_threadsafe(queue.put_nowait, {'type': 'sentence', **stamp})
                         else:
                             pending.append(pcm)
+                        cursor += n
                         if kind == 'gap':
                             loop.call_soon_threadsafe(queue.put_nowait, {
                                 'type': 'progress', 'done': index + 1, 'total': total_n,
@@ -1595,12 +2286,15 @@ async def ws_stream(ws: WebSocket):
                             loop.call_soon_threadsafe(queue.put_nowait, chunk)
                     total_ms = round((time.time() - t_start) * 1000)
                     duration = round(total / sr, 2)
-                    loop.call_soon_threadsafe(queue.put_nowait, {
+                    done_msg = {
                         'type': 'done', 'duration': duration,
                         'first_ms': first_ms if first_ms is not None else total_ms,
                         'total_ms': total_ms,
                         'rtf': round(total_ms / 1000 / duration, 3) if duration > 0 else None,
-                    })
+                    }
+                    if want_ts:
+                        done_msg['timeline'] = timeline
+                    loop.call_soon_threadsafe(queue.put_nowait, done_msg)
                     last_used = time.time()
                 except Exception as e:  # noqa: BLE001
                     if entry:
@@ -1697,11 +2391,111 @@ async def decode_endpoint(file: UploadFile = File(...)):
             os.remove(tmp)
     if speech.shape[0] > 1:
         speech = speech.mean(dim=0, keepdim=True)
-    if sr != model.sample_rate:
-        speech = torchaudio.functional.resample(speech, sr, model.sample_rate)
+    out_rate = model.sample_rate if model is not None else 24000
+    if sr != out_rate:
+        speech = torchaudio.functional.resample(speech, sr, out_rate)
     buf = io.BytesIO()
-    sf.write(buf, speech.squeeze(0).numpy(), model.sample_rate, format='WAV', subtype='PCM_16')
+    sf.write(buf, speech.squeeze(0).numpy(), out_rate, format='WAV', subtype='PCM_16')
     return Response(content=buf.getvalue(), media_type='audio/wav')
+
+
+def _preprocess_trim(speech: torch.Tensor, sample_rate: int, pad_sec: float = 0.12) -> torch.Tensor:
+    if speech.numel() == 0:
+        return speech
+    env = speech.abs().amax(dim=0)
+    peak = float(env.max().item())
+    if peak <= 1e-5:
+        return speech
+    thr = max(peak * 0.015, 2e-4)
+    active = torch.nonzero(env > thr, as_tuple=False).flatten()
+    if active.numel() == 0:
+        return speech
+    pad = int(sample_rate * pad_sec)
+    start = max(0, int(active[0].item()) - pad)
+    end = min(speech.shape[1], int(active[-1].item()) + 1 + pad)
+    if end - start < int(sample_rate * 0.2):
+        return speech
+    return speech[:, start:end].clone()
+
+
+def _preprocess_denoise(speech: torch.Tensor, sample_rate: int) -> torch.Tensor:
+    """Conservative spectral gate: estimate the per-bin noise floor from quiet
+    frames and attenuate below it, leaving speech peaks untouched."""
+    if speech.shape[1] < 2048:
+        return speech
+    x = speech.mean(dim=0)
+    n_fft, hop = 1024, 256
+    win = torch.hann_window(n_fft, device=x.device, dtype=x.dtype)
+    spec = torch.stft(x, n_fft=n_fft, hop_length=hop, win_length=n_fft,
+                      window=win, return_complex=True)
+    mag = spec.abs()
+    frames = mag.shape[1]
+    if frames < 8:
+        return speech
+    k = max(1, int(round(frames * 0.15)))
+    noise = torch.kthvalue(mag, k, dim=1, keepdim=True).values
+    gain = ((mag - 1.5 * noise) / mag.clamp_min(1e-7)).clamp(0.1, 1.0)
+    g4 = gain.unsqueeze(0).unsqueeze(0)
+    g4 = torch.nn.functional.avg_pool2d(g4, kernel_size=(1, 3), stride=1, padding=(0, 1))
+    g4 = torch.nn.functional.avg_pool2d(g4, kernel_size=(3, 1), stride=1, padding=(1, 0))
+    gain = g4.squeeze(0).squeeze(0).clamp(0.1, 1.0)
+    out = torch.istft(spec * gain, n_fft=n_fft, hop_length=hop, win_length=n_fft,
+                      window=win, length=x.numel())
+    if out.numel() != x.numel() or not bool(torch.isfinite(out).all().item()):
+        return speech
+    rms_in = float(x.pow(2).mean().sqrt().clamp_min(1e-6).item())
+    rms_out = float(out.pow(2).mean().sqrt().clamp_min(1e-6).item())
+    ratio = max(1.0, min(1.4, rms_in / rms_out))
+    return (out * ratio).clamp(-1, 1).unsqueeze(0)
+
+
+@app.post('/api/audio/preprocess')
+async def preprocess_audio_endpoint(request: Request, file: UploadFile = File(...),
+                                    trim: bool = Form(False), denoise: bool = Form(False)):
+    """Trim leading/trailing silence and/or apply spectral noise reduction,
+    returning a 24 kHz mono PCM16 WAV. Used by the clone workbench."""
+    import io
+    import soundfile as sf
+    from fastapi.responses import Response
+
+    ip = request.client.host if request.client else '?'
+    if not service_cfg['tts_enabled'] and not is_local_ip(ip):
+        raise HTTPException(409, '对外合成接口已停用')
+    suffix = os.path.splitext(file.filename or '')[1] or '.audio'
+    fd, tmp = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    try:
+        with open(tmp, 'wb') as f:
+            shutil.copyfileobj(file.file, f)
+        speech, sr, _decoder = decode_audio(tmp)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        raise HTTPException(400, 'cannot decode audio file')
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    if speech.shape[0] > 1:
+        speech = speech.mean(dim=0, keepdim=True)
+    out_rate = model.sample_rate if model is not None else 24000
+    if sr != out_rate:
+        speech = torchaudio.functional.resample(speech, sr, out_rate)
+    if speech.shape[1] == 0:
+        raise HTTPException(400, 'audio is empty')
+    original = speech
+    if denoise:
+        speech = _preprocess_denoise(speech, out_rate)
+    if trim:
+        speech = _preprocess_trim(speech, out_rate)
+    if speech.shape[1] == 0 or float(speech.abs().max().item()) <= 1e-6:
+        speech = original
+    buf = io.BytesIO()
+    sf.write(buf, speech.squeeze(0).numpy(), out_rate, format='WAV', subtype='PCM_16')
+    return Response(
+        content=buf.getvalue(),
+        media_type='audio/wav',
+        headers={'X-Duration': str(speech.shape[1] / out_rate)},
+    )
 
 
 def vc_external_allowed(ip: str) -> bool:
@@ -1885,8 +2679,13 @@ async def vc_sync(source_id: str = Form(...), voice_id: str = Form(''),
 
 @app.post('/api/clone')
 async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name: str = Form(...),
-                tags: str = Form(''), origin: str = Form('')):
-    if not prompt_text.strip():
+                tags: str = Form(''), origin: str = Form(''), engine: str = Form(''),
+                prompt_lang: str = Form('auto')):
+    eid = (engine or '').strip() or local_engine or 'cosyvoice'
+    if eid not in ext.SPEC_BY_ID:
+        raise HTTPException(400, 'unknown local engine: {}'.format(eid))
+    spec = ext.SPEC_BY_ID[eid]
+    if not prompt_text.strip() and spec.get('requires_prompt_text'):
         raise HTTPException(400, 'prompt_text is required')
     # provenance written by a .cvvoice import; validated before any file lands
     origin_meta = None
@@ -1923,24 +2722,39 @@ async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name:
         raise HTTPException(400, 'cannot decode audio file')
     if speech.shape[0] > 1:
         speech = speech.mean(dim=0, keepdim=True)
-    if sr != model.sample_rate:
-        speech = torchaudio.functional.resample(speech, sr, model.sample_rate)
-    seconds = speech.shape[1] / model.sample_rate
+    source_rate = int(sr)
+    source_duration = round(speech.shape[1] / float(source_rate), 2)
+    # Reference clips are stored at 24 kHz: CosyVoice's native rate, and a safe
+    # conversion target while an external engine is active and no CV model is loaded.
+    ref_rate = model.sample_rate if model is not None else 24000
+    resampled = sr != ref_rate
+    if resampled:
+        speech = torchaudio.functional.resample(speech, sr, ref_rate)
+    seconds = speech.shape[1] / ref_rate
+    max_sec = int(spec.get('prompt_max_seconds') or 15)
     if seconds < 2:
         os.remove(tmp)
-        raise HTTPException(400, 'audio too short: please provide 3-30 seconds of clean speech')
-    if seconds > 30:
-        speech = speech[:, :int(30 * model.sample_rate)]
-    print('[clone] decoded {}s via {} (sr={})'.format(round(seconds, 2), decoder, sr), flush=True)
-    torchaudio.save(os.path.join(vdir, 'prompt.wav'), speech, model.sample_rate)
-    torchaudio.save(os.path.join(vdir, 'sample.wav'), speech, model.sample_rate)
+        raise HTTPException(400, 'audio too short: please provide 3-{} seconds of clean speech'.format(max_sec))
+    truncated = seconds > max_sec
+    if truncated:
+        speech = speech[:, :int(max_sec * ref_rate)]
+    print('[clone] engine={} decoded {}s via {} (sr={})'.format(eid, round(seconds, 2), decoder, sr), flush=True)
+    torchaudio.save(os.path.join(vdir, 'prompt.wav'), speech, ref_rate)
+    torchaudio.save(os.path.join(vdir, 'sample.wav'), speech, ref_rate)
     os.remove(tmp)
     meta = {
         'id': vid, 'name': name.strip() or '我的音色',
         'tags': [t for t in tags.replace(',', ' ').split() if t][:4] or ['克隆'],
         'hue': int(time.time()) % 360, 'art': 'rings', 'cat': 'user',
         'prompt_text': prompt_text.strip(),
-        'duration': round(speech.shape[1] / model.sample_rate, 2),
+        'engine': eid,
+        'prompt_lang': (prompt_lang or 'auto').strip().lower() or 'auto',
+        'duration': round(speech.shape[1] / ref_rate, 2),
+        'source_duration': source_duration,
+        'source_sample_rate': source_rate,
+        'stored_rate': int(ref_rate),
+        'resampled': resampled,
+        'truncated': truncated,
         'plays': '', 'favorite': False, 'created_at': int(time.time()),
     }
     if origin_meta:
@@ -1963,20 +2777,37 @@ async def update_voice(vid: str, body: dict):
             favs.pop(vid, None)
         save_favorites(favs)
         result['favorite'] = bool(body['favorite'])
-    # rename / retag only for user-cloned voices
-    if 'name' in body or 'tags' in body:
+    # rename / retag / transcript / cloud bindings only for user-cloned voices
+    editable = ('name' in body or 'tags' in body or 'prompt_text' in body or 'bindings' in body)
+    if editable:
         if v['source'] != 'user':
-            raise HTTPException(400, 'preset voices cannot be renamed')
+            raise HTTPException(400, 'preset voices cannot be edited')
         meta_path = os.path.join(v['dir'], 'meta.json')
         with open(meta_path, encoding='utf-8') as f:
             meta = json.load(f)
         if 'name' in body:
-            meta['name'] = body['name']
+            if not isinstance(body['name'], str):
+                raise HTTPException(400, 'invalid name')
+            meta['name'] = body['name'].strip()[:80] or meta.get('name', '我的音色')
         if 'tags' in body:
-            meta['tags'] = body['tags']
+            tags = body['tags']
+            if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+                raise HTTPException(400, 'invalid tags')
+            meta['tags'] = [t.strip()[:24] for t in tags if t.strip()][:8]
+        if 'prompt_text' in body:
+            if not isinstance(body['prompt_text'], str):
+                raise HTTPException(400, 'invalid prompt_text')
+            meta['prompt_text'] = body['prompt_text'].strip()[:2000]
+        if 'bindings' in body:
+            meta['bindings'] = _sanitize_bindings(body['bindings'])
         with open(meta_path, 'w', encoding='utf-8') as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
-        result.update({k: body[k] for k in ('name', 'tags') if k in body})
+        for k in ('name', 'tags', 'prompt_text'):
+            if k in meta:
+                result[k] = meta[k]
+        if 'bindings' in meta:
+            result['bindings'] = meta['bindings']
+        result['has_prompt_text'] = bool((meta.get('prompt_text') or '').strip())
     return result
 
 
