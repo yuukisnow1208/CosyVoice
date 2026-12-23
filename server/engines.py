@@ -21,6 +21,8 @@ import time
 import urllib.error
 import urllib.request
 
+from synth_profiles import iter_pcm_frames
+
 WORKER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'engine_workers')
 
 _SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -129,33 +131,92 @@ def _default_python(venv_dir: str) -> str:
     return os.path.join(venv_dir, 'bin', 'python')
 
 
-def _prebuilt_env_dir(base: str) -> str:
+def _prebuilt_env_dir(base: str, kind: str = '') -> str:
+    if kind in ('gpu', 'cpu'):
+        return os.path.join(base, 'env-' + kind)
     return os.path.join(base, 'env')
 
 
 ENGINE_ENV_VERSION = 1
 
 
+def _read_env_meta(env_dir: str):
+    try:
+        with open(os.path.join(env_dir, 'env-meta.json'), encoding='utf-8') as f:
+            meta = json.load(f)
+        return meta if isinstance(meta, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _env_meta_ok(eid: str, meta, kind: str) -> bool:
+    return bool(
+        isinstance(meta, dict)
+        and meta.get('engine') == eid
+        and meta.get('kind') == kind
+        and int(meta.get('env_version') or 0) >= ENGINE_ENV_VERSION
+        and (not meta.get('platform') or meta.get('platform') == 'win-x64')
+    )
+
+
+def _env_kind_dir_status(eid: str, base: str, kind: str):
+    canonical = _prebuilt_env_dir(base, kind)
+    if os.path.isfile(_default_python(canonical)):
+        meta = _read_env_meta(canonical)
+        return canonical, True, _env_meta_ok(eid, meta, kind)
+    legacy = _prebuilt_env_dir(base)
+    if os.path.isfile(_default_python(legacy)):
+        meta = _read_env_meta(legacy)
+        if isinstance(meta, dict) and meta.get('kind') == kind:
+            return legacy, True, _env_meta_ok(eid, meta, kind)
+    return canonical, False, False
+
+
+def _pick_prebuilt_env(eid: str, base: str, preferred: str = '') -> str:
+    gpu = _env_kind_dir_status(eid, base, 'gpu')
+    cpu = _env_kind_dir_status(eid, base, 'cpu')
+    by_kind = {'gpu': gpu, 'cpu': cpu}
+    legacy_meta = _read_env_meta(_prebuilt_env_dir(base))
+    legacy_kind = legacy_meta.get('kind') if isinstance(legacy_meta, dict) else ''
+    pref = preferred if preferred in ('gpu', 'cpu') else ''
+    order = []
+    if pref:
+        order.append(pref)
+    if not pref and legacy_kind in ('gpu', 'cpu') and legacy_kind not in order:
+        order.append(legacy_kind)
+    for k in ('gpu', 'cpu'):
+        if k not in order:
+            order.append(k)
+    for k in order:
+        path, exists, ready = by_kind[k]
+        if exists and ready:
+            return path
+    for k in order:
+        path, exists, _ = by_kind[k]
+        if exists:
+            return path
+    return ''
+
+
+def _managed_env_dir(base: str, venv: str) -> str:
+    for cand in (_prebuilt_env_dir(base), _prebuilt_env_dir(base, 'gpu'), _prebuilt_env_dir(base, 'cpu')):
+        if os.path.abspath(venv) == os.path.abspath(cand):
+            return cand
+    return ''
+
+
 def _python_ready(eid: str, cfg: dict) -> bool:
     py = cfg['python']
     if not os.path.isfile(py):
         return False
-    env_dir = os.path.abspath(_prebuilt_env_dir(cfg['base']))
-    py_abs = os.path.abspath(py)
-    try:
-        managed = os.path.commonpath([py_abs, env_dir]) == env_dir
-    except ValueError:
-        managed = False
-    if not managed:
+    env_dir = _managed_env_dir(cfg['base'], cfg['venv'])
+    if not env_dir:
         return True
-    try:
-        with open(os.path.join(env_dir, 'env-meta.json'), encoding='utf-8') as f:
-            meta = json.load(f)
-        if meta.get('engine') != eid or meta.get('kind') not in ('gpu', 'cpu'):
-            return False
-        return int(meta.get('env_version') or 0) >= ENGINE_ENV_VERSION
-    except Exception:  # noqa: BLE001
+    meta = _read_env_meta(env_dir)
+    kind = meta.get('kind') if isinstance(meta, dict) else ''
+    if kind not in ('gpu', 'cpu'):
         return False
+    return _env_meta_ok(eid, meta, kind)
 
 
 def resolve_config(eid: str) -> dict:
@@ -172,10 +233,9 @@ def resolve_config(eid: str) -> dict:
         models = ov.get('models') or _env_path(eid, 'models') or src
     if ov.get('venv'):
         venv = ov['venv']
-    elif os.path.isfile(_default_python(_prebuilt_env_dir(base))):
-        venv = _prebuilt_env_dir(base)
     else:
-        venv = os.path.join(base, 'venv')
+        picked = _pick_prebuilt_env(eid, base, str(ov.get('env_kind') or ''))
+        venv = picked or os.path.join(base, 'venv')
     python = ov.get('python') or _env_path(eid, 'python') or _default_python(venv)
     variant = str(ov.get('variant') or spec.get('default_variant') or '')
     if variant not in (spec.get('variants') or []):
@@ -534,6 +594,55 @@ def synth_sentence(eid: str, payload: dict, timeout: float = 600.0):
     import torch
     pcm = np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768.0
     return torch.from_numpy(pcm.copy()).unsqueeze(0), sr
+
+
+def synth_stream(eid: str, payload: dict, timeout: float = 600.0):
+    """POST one full text to the worker asking for streamed PCM16 frames.
+
+    Yields ``(float32 tensor[1, N], sample_rate)`` per worker frame as soon as
+    it arrives. The worker sends a 4-byte big-endian length before each frame
+    and a zero-length frame at the end.
+    """
+    if eid not in SPEC_BY_ID:
+        raise EngineUnavailable('unknown engine: {}'.format(eid))
+    w = ensure_worker(eid)
+    short = SPEC_BY_ID[eid]['short']
+    url = 'http://127.0.0.1:{}/synth'.format(w['port'])
+    body = json.dumps(dict(payload, stream=True), ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode('utf-8', errors='replace')
+            msg = json.loads(detail).get('error') or json.loads(detail).get('message') or detail
+        except Exception:  # noqa: BLE001
+            msg = str(e)
+        raise RuntimeError('{} 合成失败：{}'.format(short, msg))
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError('{} 合成失败：{}'.format(short, e))
+    try:
+        sr = int(resp.headers.get('X-Sample-Rate') or w['health'].get('sample_rate') or
+                 SPEC_BY_ID[eid]['sample_rate'])
+        import numpy as np
+        import torch
+        try:
+            for raw in iter_pcm_frames(resp.read):
+                if len(raw) < 2:
+                    continue
+                if len(raw) % 2:
+                    raw = raw[:-1]
+                pcm = np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768.0
+                yield torch.from_numpy(pcm.copy()).unsqueeze(0), sr
+        except EOFError:
+            raise RuntimeError('{} 合成失败：音频流中断'.format(short))
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError('{} 合成失败：{}'.format(short, e))
+    finally:
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def status(eid: str) -> dict:

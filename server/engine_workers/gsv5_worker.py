@@ -2,7 +2,9 @@
 
 Protocol:
   GET  /health   -> JSON status
-  POST /synth    -> raw PCM16 LE (X-Sample-Rate: 48000)
+  POST /synth    -> raw PCM16 LE (X-Sample-Rate: 48000); with {"stream": true}
+                    framed PCM16 LE: 4-byte BE length + payload per frame, a
+                    zero-length frame terminates the stream
   POST /shutdown -> exit
 """
 import argparse
@@ -27,6 +29,7 @@ STATE = {
 }
 TTS_OBJ = None
 SYNTH_LOCK = threading.Lock()
+_FIXED_SEED = None
 LANGS = ['auto', 'auto_yue', 'en', 'zh', 'ja', 'yue', 'ko', 'all_zh', 'all_ja', 'all_yue', 'all_ko']
 
 
@@ -55,13 +58,12 @@ def _load(args):
 
         import torch
         dev_arg = (args.device or 'auto').strip()
-        if dev_arg in ('', 'auto'):
-            device = 'cuda:0' if torch.cuda.is_available() else 'cpu'
-        elif dev_arg == 'cuda':
-            device = 'cuda:0'
+        cuda_ok = torch.cuda.is_available() and not getattr(torch.version, 'hip', None)
+        if dev_arg in ('', 'auto', 'cuda'):
+            device = 'cuda:0' if cuda_ok else 'cpu'
         else:
             device = dev_arg
-        if device.startswith('cuda') and not torch.cuda.is_available():
+        if device.startswith('cuda') and not cuda_ok:
             log('CUDA unavailable, falling back to CPU')
             device = 'cpu'
         is_half = device != 'cpu'
@@ -110,7 +112,8 @@ def _load(args):
         log('load failed:', repr(e))
 
 
-def _synth(payload):
+def _prepare(payload):
+    """Validate one request and build TTS.run inputs (no model work)."""
     if STATE['state'] != 'ready' or TTS_OBJ is None:
         raise RuntimeError(STATE.get('error') or 'engine is not ready')
     text = str(payload.get('text') or '').strip()
@@ -190,22 +193,103 @@ def _synth(payload):
         'streaming_mode': False,
         'return_fragment': False,
     }
+    meta = {
+        'text': text, 'text_lang': text_lang, 'prompt_lang': prompt_lang,
+        'seed': seed,
+        'fixed_sentence_seed': bool(payload.get('fixed_sentence_seed', True)),
+    }
+    return inputs, meta
+
+
+def _reseed(seed):
+    seed = int(seed)
+    try:
+        import torch
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import random
+        random.seed(seed)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import numpy as np
+        np.random.seed(seed)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _install_fixed_seed_hook():
+    t2s_model = getattr(TTS_OBJ, 't2s_model', None)
+    decoder = getattr(t2s_model, 'model', None)
+    if decoder is None or getattr(decoder, '_studio_fixed_seed_wrapped', False):
+        return
+    orig = getattr(decoder, 'infer_panel', None)
+    if not callable(orig):
+        return
+
+    def wrapped(*args, **kwargs):
+        seed = _FIXED_SEED
+        if seed is not None:
+            _reseed(seed)
+        out = orig(*args, **kwargs)
+        if seed is not None:
+            _reseed(seed)
+        return out
+
+    try:
+        decoder.infer_panel = wrapped
+        decoder._studio_fixed_seed_wrapped = True
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _set_fixed_seed(meta):
+    global _FIXED_SEED
+    if not meta.get('fixed_sentence_seed', True):
+        _FIXED_SEED = None
+        return
+    try:
+        seed = int(meta.get('seed', -1))
+    except (TypeError, ValueError):
+        seed = -1
+    _FIXED_SEED = seed if seed >= 0 else None
+
+
+def _clear_fixed_seed():
+    global _FIXED_SEED
+    _FIXED_SEED = None
+
+
+def _synth(payload):
+    inputs, meta = _prepare(payload)
+    text_lang = meta['text_lang']
+    prompt_lang = meta['prompt_lang']
+    text = meta['text']
     with SYNTH_LOCK:
         t0 = time.time()
         import numpy as np
         chunks = []
         sr = int(STATE.get('sample_rate') or 48000)
-        for item in TTS_OBJ.run(inputs):
-            if not item:
-                continue
-            item_sr, chunk = item
-            sr = int(item_sr or sr)
-            arr = np.asarray(chunk)
-            if arr.dtype != np.int16:
-                arr = (np.clip(arr.astype('float32'), -1.0, 1.0) * 32767.0).astype(np.int16)
-            arr = np.ascontiguousarray(arr).reshape(-1)
-            if arr.size:
-                chunks.append(arr)
+        _install_fixed_seed_hook()
+        _set_fixed_seed(meta)
+        try:
+            for item in TTS_OBJ.run(inputs):
+                if not item:
+                    continue
+                item_sr, chunk = item
+                sr = int(item_sr or sr)
+                arr = np.asarray(chunk)
+                if arr.dtype != np.int16:
+                    arr = (np.clip(arr.astype('float32'), -1.0, 1.0) * 32767.0).astype(np.int16)
+                arr = np.ascontiguousarray(arr).reshape(-1)
+                if arr.size:
+                    chunks.append(arr)
+        finally:
+            _clear_fixed_seed()
         if not chunks:
             raise RuntimeError('model returned no audio')
         out = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
@@ -214,9 +298,42 @@ def _synth(payload):
         return sr, out.tobytes()
 
 
+def _stream_chunks(inputs, meta):
+    """Yield raw PCM16 fragment bytes as GPT-SoVITS finishes each fragment."""
+    import numpy as np
+    with SYNTH_LOCK:
+        t0 = time.time()
+        sr = int(STATE.get('sample_rate') or 48000)
+        total = 0
+        _install_fixed_seed_hook()
+        _set_fixed_seed(meta)
+        try:
+            for item in TTS_OBJ.run(inputs):
+                if not item:
+                    continue
+                item_sr, chunk = item
+                sr = int(item_sr or sr)
+                arr = np.asarray(chunk)
+                if arr.dtype != np.int16:
+                    arr = (np.clip(arr.astype('float32'), -1.0, 1.0) * 32767.0).astype(np.int16)
+                arr = np.ascontiguousarray(arr).reshape(-1)
+                if not arr.size:
+                    continue
+                total += int(arr.size)
+                yield arr.tobytes()
+            if total <= 0:
+                raise RuntimeError('model returned no audio')
+            log('stream lang={} prompt_lang={} chars={} sr={} dur={:.2f}s in {:.1f}s'.format(
+                meta['text_lang'], meta['prompt_lang'], len(meta['text']), sr,
+                total / float(sr), time.time() - t0))
+        finally:
+            _clear_fixed_seed()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     server_version = 'CosyVoiceGSV5Worker/1.0'
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *args):  # noqa: A003
         sys.stdout.write('[gsv5 http] ' + (fmt % args) + '\n')
@@ -248,9 +365,32 @@ class Handler(BaseHTTPRequestHandler):
         if path != '/synth':
             self._json(404, {'error': 'not found'})
             return
+        headers_sent = False
         try:
             length = int(self.headers.get('Content-Length') or 0)
             payload = json.loads(self.rfile.read(length).decode('utf-8') or '{}')
+            if payload.get('stream'):
+                # Validation runs before headers so bad requests still get JSON.
+                inputs, meta = _prepare(payload)
+                inputs = dict(inputs)
+                inputs['streaming_mode'] = False
+                inputs['return_fragment'] = True
+                sr = int(STATE.get('sample_rate') or 48000)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('X-Sample-Rate', str(sr))
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                headers_sent = True
+                for pcm in _stream_chunks(inputs, meta):
+                    if not pcm:
+                        continue
+                    self.wfile.write(len(pcm).to_bytes(4, 'big'))
+                    self.wfile.write(pcm)
+                    self.wfile.flush()
+                self.wfile.write(b'\x00\x00\x00\x00')
+                self.wfile.flush()
+                return
             sr, pcm = _synth(payload)
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream')
@@ -260,6 +400,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(pcm)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
+            if headers_sent:
+                # Mid-stream failures can only close the connection without the
+                # zero-length terminator, which the server reports as interrupted.
+                self.close_connection = True
+                try:
+                    self.wfile.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
             self._json(500, {'error': str(e)[:800] or e.__class__.__name__})
 
 

@@ -17,6 +17,7 @@ Run:  python server/app.py  (from repo root, inside the project venv)
 import asyncio
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -55,6 +56,13 @@ import engine as eng  # noqa: E402  # the torch/OpenVINO facade
 import engines as ext  # noqa: E402  # external local TTS engines (IndexTTS-2.5 / GPT-SoVITS V5)
 import engine_ops  # noqa: E402  # GPT-SoVITS training jobs + VoxCPM LoRA manifest validation
 import vc_segment  # noqa: E402  # silence-aware long-source splitter
+from synth_profiles import (  # noqa: E402
+    get_synth_profile,
+    is_native_long_text,
+    is_worker_streaming,
+    native_pause_params,
+    sanitize_markup_for_engine,
+)
 
 gsv_training = engine_ops.GsvTraining()
 
@@ -187,7 +195,7 @@ service_cfg = {
     'gen_defaults': {
         'stream': True, 'speed': 1.0, 'top_k': 25, 'flow_steps': 10,
         'max_ratio': 20, 'min_ratio': 2, 'sent_min_len': 18, 'text_frontend': True,
-        'sentence_pause': 0.0,
+        'sentence_pause': 0.0, 'fixed_sentence_seed': True,
     },
 }
 
@@ -356,7 +364,7 @@ async def set_service(body: dict):
             raise HTTPException(400, 'gen_defaults must be an object')
         base = service_cfg['gen_defaults']
         for k in ('stream', 'speed', 'top_k', 'flow_steps', 'max_ratio', 'min_ratio',
-                  'sent_min_len', 'text_frontend', 'sentence_pause'):
+                  'sent_min_len', 'text_frontend', 'sentence_pause', 'fixed_sentence_seed'):
             if k in gd:
                 base[k] = gd[k]
     save_service_cfg()
@@ -433,9 +441,9 @@ def list_gpus() -> list:
 
 
 def available_devices() -> list:
-    devs = [{'id': 'auto', 'label': '自动', 'available': True}]
+    devs = []
     has_cuda = cuda_supported()
-    for g in list_gpus():
+    for g in (list_gpus() if has_cuda else []):
         devs.append({
             'id': 'cuda:{}'.format(g['index']),
             'label': 'CUDA · {} GB'.format(g['vram_gb']),
@@ -444,6 +452,7 @@ def available_devices() -> list:
         })
     devs.append({'id': 'cuda:0', 'label': 'CUDA', 'available': has_cuda, 'hidden': True})
     devs.append({'id': 'cpu', 'label': 'CPU', 'available': True})
+    devs.append({'id': 'auto', 'label': '自动', 'available': True})
     return [d for d in devs if not d.get('hidden')]
 
 
@@ -467,8 +476,8 @@ def apply_device(pref: str) -> str:
         # OpenVINO devices are chosen at graph-compile time; there is nothing to
         # move. Report the active one so the UI does not show a stale CUDA label.
         return 'ov'
-    if pref == 'cuda':
-        pref = 'cuda:0'
+    if pref in ('auto', 'cuda'):
+        pref = 'cuda:0' if cuda_supported() else 'cpu'
     resolve_device(pref)  # raises nothing, falls back; validate explicitly below
     device_pref = pref
     dev = resolve_device(pref)
@@ -498,10 +507,13 @@ torch_fp16 = False
 # False until the user actually picks an engine; lets startup choose a sane
 # default instead of freezing on whatever the last build happened to prefer.
 engine_explicit = False
+# Remember the last OpenVINO backend so choosing the OV model does not force
+# the user back through Settings when they previously used NPU or CPU.
+last_ov_kind = 'ov-igpu'
 
 
 def load_settings() -> None:
-    global keep_mode, device_pref, auto_load, torch_fp16, engine_explicit, local_engine
+    global keep_mode, device_pref, auto_load, torch_fp16, engine_explicit, local_engine, last_ov_kind
     try:
         with open(settings_path(), encoding='utf-8') as f:
             s = json.load(f)
@@ -512,6 +524,8 @@ def load_settings() -> None:
         if s.get('engine') in eng.ENGINE_KINDS:
             engine.kind = s['engine']
             engine_explicit = True
+        if s.get('last_ov_kind') in eng.ENGINE_KINDS and eng.is_ov(s.get('last_ov_kind')):
+            last_ov_kind = s['last_ov_kind']
         torch_fp16 = bool(s.get('torch_fp16', False))
         auto_load = bool(s.get('auto_load', True))
         le = s.get('local_engine')
@@ -531,6 +545,7 @@ def save_settings() -> None:
     existing['keep_mode'] = keep_mode
     existing['device'] = device_pref
     existing['engine'] = engine.kind
+    existing['last_ov_kind'] = last_ov_kind
     existing['torch_fp16'] = torch_fp16
     existing['auto_load'] = auto_load
     existing['local_engine'] = local_engine
@@ -604,6 +619,11 @@ def model_state_path() -> str:
     return os.path.join(USER_DIR, 'model_state.json')
 
 
+def _write_model_state(mid: str) -> None:
+    with open(model_state_path(), 'w', encoding='utf-8') as f:
+        json.dump({'model_id': mid}, f)
+
+
 def list_llm_files() -> list:
     """Scan model dir for any llm* weights the user dropped in."""
     entries = []
@@ -656,8 +676,7 @@ def apply_model(mid: str) -> str:
         torch.cuda.empty_cache()
     current_model_id = mid
     install_param_hooks()
-    with open(model_state_path(), 'w', encoding='utf-8') as f:
-        json.dump({'model_id': mid}, f)
+    _write_model_state(mid)
     label = MODEL_LABELS.get(mid, mid)
     return label
 
@@ -761,8 +780,13 @@ def resolve_voice(vid: str) -> dict:
         return voices[0]
 
 
-def build_model() -> None:
-    """Construct modules and load weights (blocking, call under infer_lock)."""
+def build_model(preferred_model: str = '') -> None:
+    """Construct modules and load weights (blocking, call under infer_lock).
+
+    preferred_model lets an explicit model choice load the requested llm file
+    in the initial pass, so Base/RL/OV selection rebuilds the model only once.
+    Without it, the last saved torch weight preference is restored.
+    """
     global model, current_model_id, resident
     if model is not None:
         return
@@ -784,29 +808,43 @@ def build_model() -> None:
         return
     if not MODEL_DIR:
         raise ModelUnavailable(MODEL_ERROR or '模型尚未下载')
+    if preferred_model and not os.path.isfile(os.path.join(MODEL_DIR, preferred_model)):
+        raise ModelUnavailable('模型权重未安装：{}'.format(preferred_model))
     t0 = time.time()
     # load_torch moves the modules to the resolved device before we touch weights
     engine.load_torch(MODEL_DIR, device_pref, resolve_device, fp16=torch_fp16)
     model = engine.model
-    rl = os.path.join(MODEL_DIR, 'llm.rl.pt')
-    if os.path.isfile(rl):
-        model.model.llm.load_state_dict(
-            torch.load(rl, map_location=model.model.device, weights_only=True), strict=True)
+    saved = ''
+    if not preferred_model:
+        try:
+            with open(model_state_path(), encoding='utf-8') as f:
+                saved = json.load(f).get('model_id') or ''
+        except Exception:  # noqa: BLE001
+            saved = ''
+    target = preferred_model or saved or 'llm.rl.pt'
+    if not os.path.isfile(os.path.join(MODEL_DIR, target)):
+        for fallback in ('llm.rl.pt', 'llm.pt'):
+            if os.path.isfile(os.path.join(MODEL_DIR, fallback)):
+                target = fallback
+                break
+        else:
+            target = ''
+    if target:
+        sd = _load_state(os.path.join(MODEL_DIR, target))
+        model.model.llm.load_state_dict(sd, strict=True)
         model.model.llm.to(model.model.device).eval()
-    current_model_id = 'llm.rl.pt'
+        del sd
+        current_model_id = target
+        if preferred_model:
+            _write_model_state(target)
+        elif saved and target == saved:
+            print('restored model:', saved, flush=True)
+    else:
+        # Preserve the old fallback label when no llm weights are on disk.
+        current_model_id = 'llm.rl.pt'
     resident = model.model.device.type
     install_param_hooks()
-    print('model ready in {:.0f}s (rl={})'.format(time.time() - t0, os.path.isfile(rl)), flush=True)
-    # restore last selected model if it differs from the default RL weights
-    try:
-        with open(model_state_path(), encoding='utf-8') as f:
-            saved = json.load(f).get('model_id')
-        if saved and saved != current_model_id and os.path.isfile(os.path.join(MODEL_DIR, saved)):
-            apply_model(saved)
-            print('restored model:', saved, flush=True)
-    except Exception as e:  # noqa: BLE001
-        print('model restore skipped:', e, flush=True)
-    # load_torch already honoured device_pref, so no second move is needed here.
+    print('model ready in {:.0f}s (model={})'.format(time.time() - t0, current_model_id), flush=True)
 
 
 build_lock = threading.Lock()
@@ -834,10 +872,16 @@ def switch_engine(kind: str) -> str:
     Both paths hold 1–3 GB of weights, so the outgoing one has to go before the
     incoming one arrives — otherwise a 16 GB box starts swapping mid-switch.
     """
+    global last_ov_kind
     if kind not in eng.ENGINE_KINDS:
         raise HTTPException(400, 'unknown engine: {}'.format(kind))
     if kind == engine.kind and model is not None:
+        if eng.is_ov(kind) and last_ov_kind != kind:
+            last_ov_kind = kind
+            save_settings()
         return kind
+    if eng.is_ov(kind):
+        last_ov_kind = kind
     _drop_model(stop_ext=True)
     engine.kind = kind
     save_settings()
@@ -852,6 +896,86 @@ def reload_engine() -> str:
     if local_engine == 'cosyvoice':
         build_model()
     return engine.kind
+
+
+def _available_ov_kinds() -> list:
+    opts = eng.engine_options(MODEL_DIR)
+    return [
+        o.get('id') for o in opts
+        if isinstance(o, dict) and o.get('available') and eng.is_ov(o.get('id') or '')
+    ]
+
+
+def _pick_ov_kind(requested_engine: str = '') -> str:
+    available = _available_ov_kinds()
+    if requested_engine and requested_engine in available:
+        return requested_engine
+    if last_ov_kind in available:
+        return last_ov_kind
+    for kind in eng.ENGINE_KINDS:
+        if kind in available:
+            return kind
+    raise HTTPException(400, '当前设备没有可用的 OpenVINO 引擎')
+
+
+def choose_cosyvoice_model(choice: str, requested_engine: str = '') -> dict:
+    """Atomically pick a unified CosyVoice3 model: Base / RL / OV.
+
+    OV is a model choice, not a separate engine in the UI: it always runs on an
+    available OpenVINO backend and never touches model_state.json, so Base/RL
+    preference survives a detour through OV. Everything runs under infer_lock
+    from the HTTP endpoint and rebuilds at most once.
+    """
+    global local_engine, last_ov_kind
+    choice = (choice or '').strip().lower()
+    if choice not in ('base', 'rl', 'ov'):
+        raise HTTPException(400, 'choice must be base | rl | ov')
+    if choice == 'ov':
+        if not eng.ov_model_dir(MODEL_DIR):
+            raise HTTPException(404, 'OpenVINO 模型尚未下载（约 2.7 GB），请前往 设置 → 下载管理')
+        target_engine = _pick_ov_kind(requested_engine)
+        target_model = ''
+    else:
+        target_model = 'llm.pt' if choice == 'base' else 'llm.rl.pt'
+        if not MODEL_DIR or not os.path.isfile(os.path.join(MODEL_DIR, target_model)):
+            raise HTTPException(404, '模型权重未安装：{}'.format(target_model))
+        target_engine = 'torch'
+
+    switching_ext = local_engine != 'cosyvoice'
+    needs_build = (
+        switching_ext
+        or engine.kind != target_engine
+        or model is None
+        or (bool(target_model) and current_model_id != target_model)
+    )
+    if switching_ext:
+        local_engine = 'cosyvoice'
+        warmup.update({'state': 'idle', 'error': '', 'secs': 0.0, 't0': 0.0})
+    if needs_build:
+        _drop_model(stop_ext=True)
+        engine.kind = target_engine
+        if eng.is_ov(target_engine):
+            last_ov_kind = target_engine
+        save_settings()
+        build_model(preferred_model=target_model)
+    else:
+        if eng.is_ov(target_engine):
+            if last_ov_kind != target_engine:
+                last_ov_kind = target_engine
+                save_settings()
+        if target_model:
+            _write_model_state(target_model)
+    return {
+        'choice': choice,
+        'local_engine': local_engine,
+        'engine': engine.kind,
+        'current': current_model_id,
+        'ov_model_dir': eng.ov_model_dir(MODEL_DIR),
+        'active_device': engine.device if engine.is_ov else resolve_device(device_pref).type,
+        'resident': resident,
+        'local_engines': ext.status_by_id(),
+        'engines': eng.engine_options(MODEL_DIR),
+    }
 
 
 def get_model():
@@ -916,10 +1040,10 @@ async def startup():
     global device_pref
     load_settings()
     load_service_cfg()
-    if not cuda_supported() and (device_pref == 'cuda' or device_pref.startswith('cuda:')):
+    if device_pref in ('auto', 'cuda'):
+        device_pref = 'cuda:0' if cuda_supported() else 'cpu'
+    elif device_pref.startswith('cuda:') and not cuda_supported():
         device_pref = 'cpu'
-    elif device_pref == 'cuda':
-        device_pref = 'cuda:0'
     # Only an IR-only install needs OpenVINO as the default: the .pt path stays
     # on torch, which measured the same speed on CPU and never emitted the
     # stretched take the OV graphs occasionally produce. An explicit choice in
@@ -1235,9 +1359,25 @@ async def set_settings(body: dict):
 
 @app.get('/api/models')
 def models():
-    if engine.is_ov:
-        return {'current': current_model_id, 'models': [], 'fixed': True}
-    return {'current': current_model_id, 'models': list_llm_files()}
+    return {
+        'current': current_model_id,
+        'models': list_llm_files(),
+        'fixed': engine.is_ov,
+        'engine': engine.kind,
+        'ov_installed': bool(eng.ov_model_dir(MODEL_DIR)),
+    }
+
+
+@app.post('/api/cosyvoice/model')
+async def select_cosyvoice_model(body: dict):
+    payload = body if isinstance(body, dict) else {}
+    choice = str(payload.get('choice') or '').strip().lower()
+    requested = str(payload.get('engine') or '').strip()
+    if choice not in ('base', 'rl', 'ov'):
+        raise HTTPException(400, 'choice must be base | rl | ov')
+    async with infer_lock:
+        return await asyncio.get_running_loop().run_in_executor(
+            None, choose_cosyvoice_model, choice, requested)
 
 
 @app.post('/api/model')
@@ -1486,6 +1626,17 @@ def _cosy_has_pronunciation(text: str) -> bool:
     return any(m.group(1) not in _CV_TAG_TOKENS for m in _PRON_BRACKET_RE.finditer(text or ''))
 
 
+def _seed_cosy_rng(seed) -> None:
+    """Seed every RNG CosyVoice's flow/HiFT sampling can draw from."""
+    seed = int(seed or 0)
+    torch.manual_seed(seed)
+    try:
+        random.seed(seed)
+        np.random.seed(seed)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _build_gen_cosyvoice(text: str, v: dict, p: dict):
     """Yield ``(kind, index, total, sentence, speech)`` items for one request.
 
@@ -1510,7 +1661,8 @@ def _build_gen_cosyvoice(text: str, v: dict, p: dict):
     # dict write would not reach it — push the request params through the facade.
     engine.set_params(**current_params)
     if engine.supports_seed:
-        torch.manual_seed(p.get('seed', 0))
+        _seed_cosy_rng(p.get('seed', 0))
+    fixed_sentence_seed = bool(p.get('fixed_sentence_seed', True))
     prompt_text = '{}{}{}'.format(SYS_PROMPT, EOP, v.get('prompt_text', ''))
     text_frontend = bool(p.get('text_frontend', True))
     instruct_parts = []
@@ -1525,6 +1677,8 @@ def _build_gen_cosyvoice(text: str, v: dict, p: dict):
     total = len(sentences)
     sample_rate = model.sample_rate
     for index, sent in enumerate(sentences):
+        if fixed_sentence_seed and engine.supports_seed:
+            _seed_cosy_rng(p.get('seed', 0))
         # Pronunciation tokens must reach the tokenizer untouched, so skip
         # normalisation for sentences that carry them.
         sent_frontend = text_frontend and not _cosy_has_pronunciation(sent)
@@ -1624,10 +1778,22 @@ def _external_no_ref_voice(p: dict) -> dict:
 
 
 def _build_gen_external(text: str, v: dict, p: dict, eid: str):
-    """Same yield contract as the CosyVoice generator, backed by a worker engine."""
+    """Yield items for a worker engine.
+
+    Native long-text engines (IndexTTS-2.5, GPT-SoVITS V5) get the whole text
+    in one worker request and stream model-internal fragments back as
+    ``('chunk', 0, 1, text, speech)``; the app never splits, trims, fades or
+    inserts pauses for them. VoxCPM2 keeps the app-level sentence path.
+    """
     if len(text) > MAX_TEXT_LEN:
         raise HTTPException(400, 'text too long (max {} chars)'.format(MAX_TEXT_LEN))
     spec = ext.SPEC_BY_ID[eid]
+    profile = get_synth_profile(eid)
+    native = profile.get('mode') == 'native'
+    text, _ignored = sanitize_markup_for_engine(eid, text)
+    text = text.strip()
+    if not text:
+        raise HTTPException(400, 'text is empty')
     no_ref = _external_no_ref(eid, p)
     mode = (p.get('mode') or 'clone') if eid == 'voxcpm' else ''
     prompt_wav = ''
@@ -1657,24 +1823,51 @@ def _build_gen_external(text: str, v: dict, p: dict, eid: str):
             if not os.path.isfile(aux_path):
                 raise HTTPException(400, '附加参考音频文件不存在')
     prompt_lang = p.get('prompt_lang') or v.get('prompt_lang') or 'auto'
-    sentences = split_sentences(text, p.get('sent_min_len', 18))
+    if native:
+        p = dict(p)
+        p.update(native_pause_params(eid, p.get('sentence_pause', 0.0)))
+    sentences = [text] if native else split_sentences(text, p.get('sent_min_len', 18))
     total = len(sentences)
     if not total:
         raise HTTPException(400, 'text is empty')
     seed = int(p.get('seed', 0) or 0)
     sr = None
     cfg = ext.resolve_config(eid)
-    for index, sent in enumerate(sentences):
+
+    def make_payload(sent: str) -> dict:
         payload = {
             'text': sent,
             'prompt_lang': prompt_lang,
             'seed': seed,
+            'fixed_sentence_seed': bool(p.get('fixed_sentence_seed', True)),
         }
         if not no_ref:
             payload['spk_audio_prompt'] = prompt_wav
             payload['ref_audio_path'] = prompt_wav
             payload['prompt_text'] = prompt_text if mode in ('clone', 'ultimate', '') else ''
         payload.update(_resolve_worker_payload(spec, p, v, cfg))
+        return payload
+
+    if native:
+        payload = make_payload(text)
+        if is_worker_streaming(eid):
+            got = 0
+            for speech, rsr in ext.synth_stream(eid, payload):
+                if sr is None:
+                    sr = int(rsr)
+                elif int(rsr) != sr:
+                    speech = torchaudio.functional.resample(speech, int(rsr), sr)
+                got += 1
+                yield ('chunk', 0, 1, text, speech)
+            if got == 0:
+                raise RuntimeError('{} 没有返回音频'.format(spec.get('short') or eid))
+        else:
+            speech, rsr = ext.synth_sentence(eid, payload)
+            yield ('chunk', 0, 1, text, speech)
+        return
+
+    for index, sent in enumerate(sentences):
+        payload = make_payload(sent)
         speech, rsr = ext.synth_sentence(eid, payload)
         if sr is None:
             sr = int(rsr)
@@ -1731,6 +1924,9 @@ def _parse_params(req: dict) -> dict:
             if 'text_frontend' in req else bool(gd['text_frontend']),
             'sent_min_len': max(4, min(80, int(req.get('sent_min_len', gd['sent_min_len'])))),
             'sentence_pause': _num('sentence_pause', gd.get('sentence_pause', 0.0), 0.0, 3.0),
+            'fixed_sentence_seed': (_as_bool(req.get('fixed_sentence_seed'), bool(gd.get('fixed_sentence_seed', True)))
+                                    if 'fixed_sentence_seed' in req
+                                    else bool(gd.get('fixed_sentence_seed', True))),
             'timestamps': _as_bool(req.get('timestamps'), False),
             'stream': _as_bool(req.get('stream'), gd['stream']) if 'stream' in req else bool(gd['stream']),
             'top_k': max(1, min(100, int(req.get('top_k', gd['top_k'])))),
@@ -1936,7 +2132,8 @@ async def _ws_vc(ws: WebSocket, ws_ip: str, req: dict) -> None:
 
 @app.post('/api/tts')
 async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed: int = 0, instruct: str = '',
-                   text_frontend: bool = None, sent_min_len: int = None, top_k: int = None,
+                   text_frontend: bool = None, sent_min_len: int = None, fixed_sentence_seed: bool = None,
+                   top_k: int = None,
                    flow_steps: int = None, max_ratio: int = None, min_ratio: int = None,
                    engine: str = '', lang: str = '', text_lang: str = '', prompt_lang: str = '',
                    duration_factor: float = None, emo_alpha: float = None, emo_vector: str = '',
@@ -1957,7 +2154,8 @@ async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed
         raise HTTPException(409, '对外合成接口已停用')
     raw = {
         'speed': speed, 'instruct': instruct, 'text_frontend': text_frontend,
-        'sent_min_len': sent_min_len, 'top_k': top_k, 'flow_steps': flow_steps,
+        'sent_min_len': sent_min_len, 'fixed_sentence_seed': fixed_sentence_seed,
+        'top_k': top_k, 'flow_steps': flow_steps,
         'max_ratio': max_ratio, 'min_ratio': min_ratio, 'seed': seed, 'engine': engine,
         'lang': lang or text_lang, 'prompt_lang': prompt_lang, 'duration_factor': duration_factor,
         'emo_alpha': emo_alpha, 'emo_vector': emo_vector, 'use_emo_text': use_emo_text,
@@ -1987,6 +2185,10 @@ async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed
     entry = log_synth_start(ip, v['name'], text)
     eid = resolve_engine(p, v)
     p['engine'] = eid
+    text, ignored_tags = sanitize_markup_for_engine(eid, text)
+    text = text.strip()
+    if not text:
+        raise HTTPException(400, 'text is empty')
     chunks = []
     sr_box = {'sr': ext.SPEC_BY_ID[eid]['sample_rate']}
 
@@ -2020,10 +2222,13 @@ async def tts_sync(voice_id: str = '', text: str = '', speed: float = None, seed
     buf = io.BytesIO()
     torchaudio.save(buf, speech, sr, format='wav')
     from fastapi.responses import Response
+    headers = {'X-Duration': str(speech.shape[1] / sr)}
+    if ignored_tags:
+        headers['X-Ignored-Tags'] = json.dumps(ignored_tags, ensure_ascii=True)
     return Response(
         content=buf.getvalue(),
         media_type='audio/wav',
-        headers={'X-Duration': str(speech.shape[1] / sr)},
+        headers=headers,
     )
 
 
@@ -2068,6 +2273,10 @@ async def tts_stream(request: Request, format: str = 'pcm'):
     eid = resolve_engine(p, v)
     p['engine'] = eid
     p['stream'] = True
+    text, ignored_tags = sanitize_markup_for_engine(eid, text)
+    text = text.strip()
+    if not text:
+        raise HTTPException(400, 'text is empty')
     spec_sr = int(ext.SPEC_BY_ID[eid].get('sample_rate') or 24000)
     hint_sr = spec_sr
     try:
@@ -2159,6 +2368,8 @@ async def tts_stream(request: Request, format: str = 'pcm'):
         'X-Audio-Format': 'wav_pcm_s16le' if fmt == 'wav' else 'pcm_s16le',
         'Cache-Control': 'no-store',
     }
+    if ignored_tags:
+        headers['X-Ignored-Tags'] = json.dumps(ignored_tags, ensure_ascii=True)
     return StreamingResponse(
         stream_body(),
         media_type='audio/wav' if fmt == 'wav' else 'audio/L16',
@@ -2213,6 +2424,11 @@ async def ws_stream(ws: WebSocket):
                 continue
             p = dict(p)
             p['engine'] = eid
+            text, ignored_tags = sanitize_markup_for_engine(eid, text)
+            text = text.strip()
+            if not text:
+                await ws.send_json({'type': 'error', 'message': 'text is empty'})
+                continue
 
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue = asyncio.Queue()
@@ -2251,10 +2467,12 @@ async def ws_stream(ws: WebSocket):
                     # unit of work that actually exists. Tell the client how
                     # many there are up front, then report each finished one:
                     # that is a real fraction of the job, not an estimate.
-                    total_sents = max(1, len(split_sentences(text, p['sent_min_len'])))
+                    total_sents = 1 if is_native_long_text(eid) else max(
+                        1, len(split_sentences(text, p['sent_min_len'])))
                     loop.call_soon_threadsafe(queue.put_nowait, {
                         'type': 'start', 'sample_rate': sr, 'sentences': total_sents,
                         'channels': 1, 'bits': 16, 'format': 'pcm_s16le',
+                        'ignored_tags': ignored_tags,
                     })
                     for kind, index, total_n, _sent, speech in build_gen(text, v, p):
                         pcm = to_pcm16(speech)
@@ -2268,7 +2486,7 @@ async def ws_stream(ws: WebSocket):
                                 'end': round((cursor + n) / sr, 3),
                             }
                             timeline.append(stamp)
-                        if kind == 'speech' and first_ms is None:
+                        if kind in ('speech', 'chunk') and first_ms is None:
                             first_ms = round((time.time() - t_start) * 1000)
                         if p['stream']:
                             loop.call_soon_threadsafe(queue.put_nowait, pcm)

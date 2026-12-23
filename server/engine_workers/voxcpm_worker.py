@@ -43,9 +43,15 @@ def _load(args):
         from voxcpm import VoxCPM
 
         dev_arg = (args.device or 'auto').strip()
-        device = None if dev_arg in ('', 'auto') else dev_arg
-        if device and str(device).startswith('cuda') and not torch.cuda.is_available():
-            raise RuntimeError('未检测到可用的 CUDA 设备，请改用 CPU 环境或检查显卡驱动')
+        cuda_ok = torch.cuda.is_available() and not getattr(torch.version, 'hip', None)
+        if dev_arg in ('', 'auto'):
+            device = 'cuda:0' if cuda_ok else None
+        elif dev_arg == 'cuda':
+            device = 'cuda:0'
+        else:
+            device = dev_arg
+        if device and str(device).startswith('cuda') and not cuda_ok:
+            raise RuntimeError('未检测到可用的 NVIDIA CUDA 设备，请改用 CPU 环境或检查显卡驱动')
         lora_weights = ''
         lora_arg = (getattr(args, 'lora_weights', '') or '').strip()
         if lora_arg:
