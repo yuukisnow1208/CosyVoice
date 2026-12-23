@@ -247,19 +247,19 @@ class GsvTraining:
                 'created_at': time.time(),
                 'started_at': 0.0,
                 'finished_at': 0.0,
+                'paths': spec['paths'],
+                'dataset': spec['dataset'],
+                'plan': [
+                    {'id': s['id'], 'label': s['label'], 'cmd': s['cmd'],
+                     'env': sorted(s.get('env', {}).keys())}
+                    for s in spec['steps']
+                ],
             }
             if dry_run:
                 job['state'] = 'dry_run'
                 job['steps'] = [
                     {'id': s['id'], 'label': s['label'], 'state': 'dry_run'} for s in spec['steps']
                 ]
-                job['plan'] = [
-                    {'id': s['id'], 'label': s['label'], 'cmd': s['cmd'],
-                     'env': sorted(s.get('env', {}).keys())}
-                    for s in spec['steps']
-                ]
-                job['paths'] = spec['paths']
-                job['dataset'] = spec['dataset']
                 self._job = job
                 return self._public(job)
             self._cancel.clear()

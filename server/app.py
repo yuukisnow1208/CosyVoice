@@ -55,6 +55,7 @@ from cosyvoice.cli.cosyvoice import AutoModel  # noqa: E402
 import engine as eng  # noqa: E402  # the torch/OpenVINO facade
 import engines as ext  # noqa: E402  # external local TTS engines (IndexTTS-2.5 / GPT-SoVITS V5)
 import engine_ops  # noqa: E402  # GPT-SoVITS training jobs + VoxCPM LoRA manifest validation
+import training_ops  # noqa: E402  # unified local training hub (CosyVoice3 / GSV5 / VoxCPM2)
 import vc_segment  # noqa: E402  # silence-aware long-source splitter
 from synth_profiles import (  # noqa: E402
     get_synth_profile,
@@ -118,6 +119,7 @@ except RuntimeError as _e:  # noqa: BLE001
     MODEL_DIR = ''
     MODEL_ERROR = str(_e)
     print('[model] not found, server starts in model-less mode:', _e, flush=True)
+training_hub = training_ops.TrainingHub(MODEL_DIR, ROOT, sys.executable, gsv=gsv_training)
 VOICE_DIR = os.environ.get('COSYVOICE_VOICE_DIR', 'E:/CosyVoice3/studio/resources/voices')
 USER_DIR = os.environ.get('COSYVOICE_USER_DIR', 'E:/CosyVoice3/studio/data')
 PORT = int(os.environ.get('COSYVOICE_PORT', '51701'))
@@ -942,10 +944,28 @@ def choose_cosyvoice_model(choice: str, requested_engine: str = '') -> dict:
         target_engine = 'torch'
 
     switching_ext = local_engine != 'cosyvoice'
+    flow_restored = False
+    if target_model and MODEL_DIR:
+        state = training_ops.get_active_state('cosyvoice') or {}
+        prev_targets = state.get('targets') or []
+        should_restore = (
+            'flow' in prev_targets or 'hifigan' in prev_targets
+            or (not state and any(
+                os.path.isfile(os.path.join(MODEL_DIR, n + '.orig.bak'))
+                for n in ('flow.pt', 'hift.pt')
+            ))
+        )
+        if should_restore:
+            for dest_name in ('flow.pt', 'hift.pt'):
+                bak = os.path.join(MODEL_DIR, dest_name + '.orig.bak')
+                if os.path.isfile(bak):
+                    shutil.copy2(bak, os.path.join(MODEL_DIR, dest_name))
+                    flow_restored = True
     needs_build = (
         switching_ext
         or engine.kind != target_engine
         or model is None
+        or flow_restored
         or (bool(target_model) and current_model_id != target_model)
     )
     if switching_ext:
@@ -965,6 +985,10 @@ def choose_cosyvoice_model(choice: str, requested_engine: str = '') -> dict:
                 save_settings()
         if target_model:
             _write_model_state(target_model)
+    if target_model:
+        training_ops.set_active_state('cosyvoice', {
+            'asset_id': '', 'targets': [], 'base_llm': target_model, 'updated_at': time.time(),
+        })
     return {
         'choice': choice,
         'local_engine': local_engine,
@@ -1217,22 +1241,17 @@ async def gsv5_train_start(body: dict = None):
     payload = body or {}
     try:
         if not payload.get('dry_run'):
+            training_hub.preflight('gsv5', payload)
             async with infer_lock:
                 _drop_model(stop_ext=True)
-                try:
-                    return gsv_training.start(payload)
-                except ValueError as e:
-                    raise HTTPException(400, str(e))
-                except RuntimeError as e:
-                    raise HTTPException(409, str(e))
-        try:
-            return gsv_training.start(payload)
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        except RuntimeError as e:
-            raise HTTPException(409, str(e))
+                return training_hub.start('gsv5', payload)
+        return training_hub.start('gsv5', payload)
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, str(e)[:500] or e.__class__.__name__)
 
@@ -1264,6 +1283,565 @@ def voxcpm_validate_manifest(body: dict = None):
         return engine_ops.validate_vox_manifest((body or {}).get('path'))
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+# ---------------------------------------------------------------- training assets
+
+def _cosy_asset_token(asset: dict) -> str:
+    rid = str(asset.get('id') or '')
+    if rid.startswith('llm-'):
+        return rid[len('llm-'):]
+    fp = (asset.get('files') or {}).get('llm') or ''
+    bn = os.path.basename(fp)
+    if bn.startswith('llm.trained-') and bn.endswith('.pt'):
+        return bn[len('llm.trained-'):-len('.pt')]
+    return rid[:8]
+
+
+def _cosy_base_llm(state=None, prefer: str = '') -> str:
+    state = state if isinstance(state, dict) else training_ops.get_active_state('cosyvoice')
+    cands = []
+    for cand in (prefer, state.get('base_llm'), 'llm.rl.pt', 'llm.pt'):
+        if cand and cand not in cands:
+            cands.append(cand)
+    if not MODEL_DIR:
+        return ''
+    for cand in cands:
+        if cand in ('llm.rl.pt', 'llm.pt') and os.path.isfile(os.path.join(MODEL_DIR, cand)):
+            return cand
+    return ''
+
+
+def _cosy_active() -> dict:
+    cur = globals().get('current_model_id', '')
+    assets = training_ops.list_assets('cosyvoice', MODEL_DIR)
+    state = training_ops.get_active_state('cosyvoice')
+    base = {
+        'engine': 'cosyvoice', 'kind': 'base', 'asset_id': '', 'name': '原始权重',
+        'targets': [], 'detail': 'Base / RL 基线', 'variant': engine.kind,
+    }
+    if engine.is_ov:
+        return {**base, 'kind': 'base', 'name': 'OpenVINO 固定权重', 'detail': 'OpenVINO 引擎不支持训练权重',
+                'variant': engine.kind}
+    aid = str(state.get('asset_id') or '')
+    targets = [t for t in (state.get('targets') or []) if t in ('llm', 'flow', 'hifigan')]
+    if aid and targets:
+        asset = next((a for a in assets if str(a.get('id')) == aid), None)
+        if asset:
+            tok = _cosy_asset_token(asset)
+            if 'llm' not in targets or cur == f'llm.trained-{tok}.pt':
+                full = set(asset.get('targets') or [])
+                partial = bool(full - set(targets))
+                return {
+                    'engine': 'cosyvoice', 'kind': 'partial' if partial else 'trained',
+                    'asset_id': aid, 'name': asset.get('name') or aid,
+                    'targets': targets, 'detail': '部分模块' if partial else '全套权重',
+                    'variant': engine.kind,
+                }
+    if not state:
+        backups = []
+        if MODEL_DIR:
+            for key, name in (('flow', 'flow.pt.orig.bak'), ('hifigan', 'hift.pt.orig.bak')):
+                if os.path.isfile(os.path.join(MODEL_DIR, name)):
+                    backups.append(key)
+        if cur.startswith('llm.trained-'):
+            tok = cur[len('llm.trained-'):-len('.pt')]
+            asset = next((a for a in assets if _cosy_asset_token(a) == tok), None)
+            return {
+                'engine': 'cosyvoice', 'kind': 'trained', 'asset_id': asset.get('id') if asset else '',
+                'name': asset.get('name') if asset else cur, 'targets': ['llm'],
+                'detail': 'LLM 权重', 'variant': engine.kind,
+            }
+        if backups:
+            return {
+                'engine': 'cosyvoice', 'kind': 'custom', 'asset_id': '',
+                'name': '自定义权重', 'targets': backups,
+                'detail': 'Flow / HiFi-GAN 已被替换', 'variant': engine.kind,
+            }
+    return base
+
+
+def _external_active(eid: str) -> dict:
+    try:
+        cfg = ext.resolve_config(eid)
+    except Exception:  # noqa: BLE001
+        return {'engine': eid, 'kind': 'base', 'asset_id': '', 'name': '原始权重', 'detail': ''}
+    assets = training_ops.list_assets(eid)
+    if eid == 'gsv5':
+        g = str(cfg.get('gpt_weights') or '')
+        s = str(cfg.get('sovits_weights') or '')
+        if g and s:
+            ng, ns = training_ops._norm_path(g), training_ops._norm_path(s)
+            for a in assets:
+                files = a.get('files') or {}
+                if (training_ops._norm_path(str(files.get('gpt') or '')) == ng
+                        and training_ops._norm_path(str(files.get('sovits') or '')) == ns):
+                    return {
+                        'engine': eid, 'kind': 'trained', 'asset_id': a.get('id'),
+                        'name': a.get('name'), 'variant': a.get('variant') or cfg.get('variant') or '',
+                        'detail': os.path.basename(s), 'targets': ['gpt', 'sovits'],
+                    }
+        if g or s:
+            return {
+                'engine': eid, 'kind': 'custom', 'asset_id': '', 'name': '自定义权重',
+                'variant': cfg.get('variant') or '',
+                'detail': os.path.basename(s or g), 'targets': ['gpt' if g else '', 'sovits' if s else ''],
+            }
+        return {'engine': eid, 'kind': 'base', 'asset_id': '', 'name': '原始权重',
+                'variant': cfg.get('variant') or '', 'detail': '默认 GPT / SoVITS 权重', 'targets': []}
+    if eid == 'voxcpm':
+        lora = str(cfg.get('lora_weights') or '')
+        if lora:
+            nl = training_ops._norm_path(lora)
+            for a in assets:
+                files = a.get('files') or {}
+                if training_ops._norm_path(str(files.get('lora') or '')) == nl:
+                    return {
+                        'engine': eid, 'kind': 'trained', 'asset_id': a.get('id'),
+                        'name': a.get('name'), 'detail': os.path.basename(lora), 'targets': ['lora'],
+                    }
+            return {
+                'engine': eid, 'kind': 'custom', 'asset_id': '', 'name': '自定义权重',
+                'detail': os.path.basename(lora), 'targets': ['lora'],
+            }
+        return {'engine': eid, 'kind': 'base', 'asset_id': '', 'name': '原始权重',
+                'detail': '默认模型权重', 'targets': []}
+    return {'engine': eid, 'kind': 'base', 'asset_id': '', 'name': '原始权重', 'detail': '', 'targets': []}
+
+
+def _active_for_engine(eid: str) -> dict:
+    if eid == 'cosyvoice':
+        return _cosy_active()
+    return _external_active(eid)
+
+
+def _engines_doc_path() -> str:
+    return os.path.join(ext.user_dir(), 'engines.json')
+
+
+def _read_engines_doc() -> dict:
+    try:
+        with open(_engines_doc_path(), encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _write_engines_doc(doc: dict) -> None:
+    path = _engines_doc_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def _patch_engine_doc(doc: dict, eid: str, patch: dict) -> None:
+    entry = doc.get(eid)
+    entry = dict(entry) if isinstance(entry, dict) else {}
+    for key, val in patch.items():
+        if val is None or val == '':
+            entry.pop(key, None)
+        else:
+            entry[key] = val
+    if entry:
+        doc[eid] = entry
+    else:
+        doc.pop(eid, None)
+
+
+def _cosy_apply_core(asset_id):
+    """Activate a full Cosy training profile, or restore the base weights."""
+    if engine.is_ov:
+        raise HTTPException(409, 'OpenVINO 引擎使用转换后的固定权重，不能应用训练权重')
+    if not MODEL_DIR:
+        raise HTTPException(503, MODEL_ERROR or '模型尚未下载')
+    state = training_ops.get_active_state('cosyvoice') or {}
+    prev_targets = [t for t in (state.get('targets') or []) if t in ('llm', 'flow', 'hifigan')]
+    cur = globals().get('current_model_id', '')
+    base_llm = _cosy_base_llm(state, cur if cur in ('llm.rl.pt', 'llm.pt') else '')
+
+    if not asset_id:
+        restored, reload_required = _cosy_restore_files(base_llm)
+        training_ops.set_active_state('cosyvoice', {
+            'asset_id': '', 'targets': [], 'base_llm': base_llm, 'restored_at': time.time(),
+        })
+        return {
+            'ok': True, 'engine': 'cosyvoice', 'applied': [], 'restored': restored,
+            'reload_required': reload_required, 'model_dir': MODEL_DIR,
+            'active': _cosy_active(),
+        }
+
+    rec = training_ops.get_asset('cosyvoice', asset_id)
+    if not rec:
+        raise HTTPException(404, '训练资产不存在')
+    asset = training_ops.describe_asset(rec, MODEL_DIR)
+    if not asset.get('ready'):
+        raise HTTPException(400, '训练权重文件缺失：{}'.format('、'.join(asset.get('missing') or [])))
+    files = asset.get('resolved_files') or {}
+    targets = [t for t in ('llm', 'flow', 'hifigan') if t in (asset.get('targets') or [])]
+
+    applied = []
+    restored = []
+    reload_required = False
+    for t, dest_name in (('flow', 'flow.pt'), ('hifigan', 'hift.pt')):
+        dest = os.path.join(MODEL_DIR, dest_name)
+        bak = dest + '.orig.bak'
+        if t in targets:
+            src = files.get(t) or ''
+            if not src or not os.path.isfile(src):
+                raise HTTPException(400, f'训练产物缺失：{t}')
+            if training_ops._norm_path(src) != training_ops._norm_path(dest):
+                if not os.path.isfile(bak) and os.path.isfile(dest):
+                    shutil.copy2(dest, bak)
+                shutil.copy2(src, dest)
+            applied.append(t)
+            reload_required = True
+        else:
+            should_restore = (t in prev_targets) or (not state and os.path.isfile(bak))
+            if should_restore and os.path.isfile(bak):
+                shutil.copy2(bak, dest)
+                restored.append(t)
+                reload_required = True
+
+    if reload_required:
+        _drop_model(stop_ext=False)
+
+    if 'llm' in targets:
+        src = files.get('llm') or ''
+        if not src or not os.path.isfile(src):
+            raise HTTPException(400, '训练产物缺失：llm')
+        tok = _cosy_asset_token(asset)
+        name = f'llm.trained-{tok}.pt'
+        dest = os.path.join(MODEL_DIR, name)
+        if training_ops._norm_path(src) != training_ops._norm_path(dest):
+            sd = torch.load(src, map_location='cpu', weights_only=False)
+            clean = {k: v for k, v in sd.items() if torch.is_tensor(v)}
+            if not clean:
+                raise HTTPException(400, 'LLM 权重文件为空')
+            torch.save(clean, dest)
+        if model is not None:
+            if globals().get('current_model_id', '') != name:
+                apply_model(name)
+        else:
+            _write_model_state(name)
+        applied.append('llm')
+    elif base_llm and globals().get('current_model_id', '') != base_llm:
+        if model is not None:
+            apply_model(base_llm)
+        else:
+            _write_model_state(base_llm)
+        restored.append('llm')
+
+    training_ops.set_active_state('cosyvoice', {
+        'asset_id': asset_id, 'targets': targets, 'base_llm': base_llm, 'updated_at': time.time(),
+    })
+    return {
+        'ok': True, 'engine': 'cosyvoice', 'applied': applied, 'restored': restored,
+        'reload_required': reload_required, 'model_dir': MODEL_DIR,
+        'active': _cosy_active(),
+    }
+
+
+def _cosy_restore_files(base_llm: str):
+    restored = []
+    reload_required = False
+    for key, dest_name in (('flow', 'flow.pt'), ('hifigan', 'hift.pt')):
+        dest = os.path.join(MODEL_DIR, dest_name)
+        bak = dest + '.orig.bak'
+        if os.path.isfile(bak):
+            shutil.copy2(bak, dest)
+            restored.append(key)
+            reload_required = True
+    if reload_required:
+        _drop_model(stop_ext=False)
+    if base_llm:
+        if model is not None:
+            if globals().get('current_model_id', '') != base_llm:
+                apply_model(base_llm)
+        else:
+            _write_model_state(base_llm)
+        restored.append('llm')
+    return restored, reload_required
+
+
+def _external_activate_core(eid: str, asset_id):
+    prev_doc = _read_engines_doc()
+    doc = json.loads(json.dumps(prev_doc))
+    if asset_id:
+        rec = training_ops.get_asset(eid, asset_id)
+        if not rec:
+            raise HTTPException(404, '训练资产不存在')
+        asset = training_ops.describe_asset(rec)
+        if not asset.get('ready'):
+            raise HTTPException(400, '训练权重文件缺失：{}'.format('、'.join(asset.get('missing') or [])))
+        files = asset.get('files') or {}
+        if eid == 'gsv5':
+            if not files.get('gpt') or not files.get('sovits'):
+                raise HTTPException(400, '训练资产缺少 GPT 或 SoVITS 权重')
+            patch = {'gpt_weights': files['gpt'], 'sovits_weights': files['sovits']}
+            variant = str(asset.get('variant') or '').strip()
+            if variant:
+                spec = ext.SPEC_BY_ID.get(eid) or {}
+                if variant not in (spec.get('variants') or []):
+                    raise HTTPException(400, '训练资产的底模版本无效：{}'.format(variant))
+                patch['variant'] = variant
+        elif eid == 'voxcpm':
+            if not files.get('lora'):
+                raise HTTPException(400, '训练资产缺少 LoRA 目录')
+            patch = {'lora_weights': files['lora']}
+        else:
+            raise HTTPException(400, '该引擎不支持训练权重')
+    else:
+        if eid == 'gsv5':
+            patch = {'gpt_weights': '', 'sovits_weights': ''}
+        elif eid == 'voxcpm':
+            patch = {'lora_weights': ''}
+        else:
+            raise HTTPException(400, '该引擎不支持训练权重')
+
+    _patch_engine_doc(doc, eid, patch)
+    _write_engines_doc(doc)
+
+    st = ext.status(eid)
+    active = local_engine == eid
+    installed_ok = bool(st.get('installed')) and not st.get('needs_env')
+    should_run = installed_ok and (
+        st.get('state') in ('ready', 'loading')
+        or (active and st.get('state') in ('ready', 'loading', 'error'))
+    )
+    ext.stop_worker(eid)
+    if should_run:
+        try:
+            ext.ensure_worker(eid)
+        except Exception as e:  # noqa: BLE001
+            _write_engines_doc(prev_doc)
+            try:
+                ext.stop_worker(eid)
+                if st.get('state') in ('ready', 'loading', 'error'):
+                    ext.ensure_worker(eid)
+            except Exception:  # noqa: BLE001
+                pass
+            msg = str(e)[:400] or e.__class__.__name__
+            raise HTTPException(400, '权重加载失败，已恢复原配置：{}'.format(msg))
+    return {
+        'ok': True, 'engine': eid, 'reload_required': should_run,
+        'active': _active_for_engine(eid), 'engines': ext.status_by_id(),
+    }
+
+
+# ---------------------------------------------------------------- unified training
+
+@app.get('/api/training/assets')
+def training_assets(engine_id: str = ''):
+    eid = str(engine_id or '').strip()
+    if eid and eid not in ('cosyvoice', 'gsv5', 'voxcpm', 'index25'):
+        raise HTTPException(400, '不支持的引擎')
+    training_ops.sync_hub_assets(training_hub, MODEL_DIR)
+    if eid:
+        assets = [] if eid == 'index25' else training_ops.list_assets(eid, MODEL_DIR)
+        return {'assets': assets, 'active': _active_for_engine(eid) if eid != 'index25' else {
+            'engine': eid, 'kind': 'base', 'asset_id': '', 'name': '原始权重', 'detail': '', 'targets': [],
+        }}
+    assets = training_ops.list_assets('', MODEL_DIR)
+    active = {e: _active_for_engine(e) for e in ('cosyvoice', 'gsv5', 'voxcpm')}
+    return {'assets': assets, 'active': active}
+
+
+@app.post('/api/training/{engine_id}/activate')
+async def training_activate(engine_id: str, body: dict = None):
+    eid = str(engine_id or '').strip()
+    if eid in ('index25', 'indextts'):
+        raise HTTPException(400, 'IndexTTS-2.5 不支持训练权重')
+    if eid not in ('cosyvoice', 'gsv5', 'voxcpm'):
+        raise HTTPException(400, '不支持的引擎')
+    if training_hub.active():
+        raise HTTPException(409, '训练进行中，暂不能切换权重')
+    training_ops.sync_hub_assets(training_hub, MODEL_DIR)
+    payload = body if isinstance(body, dict) else {}
+    raw = payload.get('asset_id')
+    asset_id = str(raw).strip() if raw is not None else ''
+    try:
+        async with infer_lock:
+            if eid == 'cosyvoice':
+                return await asyncio.get_running_loop().run_in_executor(None, _cosy_apply_core, asset_id or None)
+            return await asyncio.get_running_loop().run_in_executor(None, _external_activate_core, eid, asset_id or None)
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, str(e)[:500] or e.__class__.__name__)
+
+
+@app.get('/api/training/engines')
+def training_engines():
+    return {'engines': training_ops.engines_meta(), 'active': training_hub.active()}
+
+
+@app.post('/api/training/{engine_id}/start')
+async def training_start(engine_id: str, body: dict = None):
+    payload = body or {}
+    try:
+        if not payload.get('dry_run'):
+            training_hub.preflight(engine_id, payload)
+            async with infer_lock:
+                _drop_model(stop_ext=True)
+                return training_hub.start(engine_id, payload)
+        return training_hub.start(engine_id, payload)
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, str(e)[:500] or e.__class__.__name__)
+
+
+@app.get('/api/training/{engine_id}/latest')
+def training_latest(engine_id: str):
+    return {'job': training_hub.latest(engine_id)}
+
+
+@app.get('/api/training/jobs/{job_id}')
+def training_job_get(job_id: str):
+    job = training_hub.get(job_id)
+    if not job:
+        raise HTTPException(404, '训练任务不存在')
+    return job
+
+
+@app.post('/api/training/jobs/{job_id}/cancel')
+def training_job_cancel(job_id: str):
+    job = training_hub.cancel(job_id)
+    if not job:
+        raise HTTPException(404, '训练任务不存在')
+    return job
+
+
+@app.get('/api/training/cosyvoice/weights')
+def cosyvoice_training_weights():
+    backups = {}
+    trained_llm = []
+    if MODEL_DIR and os.path.isdir(MODEL_DIR):
+        backups = {
+            'flow': os.path.isfile(os.path.join(MODEL_DIR, 'flow.pt.orig.bak')),
+            'hifigan': os.path.isfile(os.path.join(MODEL_DIR, 'hift.pt.orig.bak')),
+        }
+        trained_llm = sorted(
+            n for n in os.listdir(MODEL_DIR)
+            if n.startswith('llm.trained-') and n.endswith('.pt')
+        )
+    return {
+        'model_dir': MODEL_DIR,
+        'backups': backups,
+        'trained_llm': trained_llm,
+        'current_llm': globals().get('current_model_id', ''),
+        'engine_kind': engine.kind,
+        'fixed': bool(engine.is_ov),
+    }
+
+
+@app.post('/api/training/cosyvoice/apply')
+async def cosyvoice_training_apply(body: dict = None):
+    payload = body or {}
+    raw_targets = payload.get('targets')
+    if isinstance(raw_targets, str):
+        raw_targets = [raw_targets]
+    targets = [t for t in ('llm', 'flow', 'hifigan') if t in [str(x).strip().lower() for x in (raw_targets or [])]]
+    if not targets:
+        raise HTTPException(400, '请选择要应用的权重')
+    if engine.is_ov:
+        raise HTTPException(409, 'OpenVINO 引擎使用转换后的固定权重，不能应用训练权重')
+    if not MODEL_DIR:
+        raise HTTPException(503, MODEL_ERROR or '模型尚未下载')
+    job_id = str(payload.get('job_id') or '').strip()
+    job = training_hub.get(job_id) if job_id else None
+    if job is None:
+        job = training_hub.latest('cosyvoice')
+    if not job or job.get('state') != 'done':
+        raise HTTPException(409, '训练任务尚未完成')
+    training_ops.record_asset('cosyvoice', job)
+    artifacts = job.get('artifacts') or {}
+    job_id = str(job.get('id') or 'job')
+
+    def run():
+        state = training_ops.get_active_state('cosyvoice') or {}
+        base_llm = _cosy_base_llm(
+            state,
+            globals().get('current_model_id', '') if globals().get('current_model_id', '') in ('llm.pt', 'llm.rl.pt') else '',
+        )
+        applied = []
+        reload_required = False
+        for t in targets:
+            src = artifacts.get(t) or (artifacts.get('hift') if t == 'hifigan' else '')
+            if not src or not os.path.isfile(src):
+                raise HTTPException(400, f'训练产物缺失：{t}')
+            if t == 'llm':
+                sd = torch.load(src, map_location='cpu', weights_only=False)
+                clean = {k: v for k, v in sd.items() if torch.is_tensor(v)}
+                if not clean:
+                    raise HTTPException(400, 'LLM 权重文件为空')
+                name = f'llm.trained-{job_id[:8]}.pt'
+                dest = os.path.join(MODEL_DIR, name)
+                if training_ops._norm_path(src) != training_ops._norm_path(dest):
+                    torch.save(clean, dest)
+                if model is not None:
+                    if globals().get('current_model_id', '') != name:
+                        apply_model(name)
+                else:
+                    _write_model_state(name)
+                applied.append('llm')
+            else:
+                dest_name = 'hift.pt' if t == 'hifigan' else 'flow.pt'
+                dest = os.path.join(MODEL_DIR, dest_name)
+                bak = dest + '.orig.bak'
+                if not os.path.isfile(bak) and os.path.isfile(dest):
+                    shutil.copy2(dest, bak)
+                shutil.copy2(src, dest)
+                applied.append(t)
+                reload_required = True
+        if reload_required:
+            _drop_model(stop_ext=False)
+        prev_targets = list(state.get('targets') or []) if str(state.get('asset_id') or '') == job_id else []
+        merged = [t for t in ('llm', 'flow', 'hifigan') if t in set(prev_targets) | set(applied)]
+        training_ops.set_active_state('cosyvoice', {
+            'asset_id': job_id, 'targets': merged, 'base_llm': base_llm, 'updated_at': time.time(),
+        })
+        return {
+            'ok': True,
+            'applied': applied,
+            'reload_required': reload_required,
+            'model_dir': MODEL_DIR,
+        }
+
+    async with infer_lock:
+        try:
+            return await asyncio.get_running_loop().run_in_executor(None, run)
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, str(e)[:500] or e.__class__.__name__)
+
+
+@app.post('/api/training/cosyvoice/restore')
+async def cosyvoice_training_restore():
+    if engine.is_ov:
+        raise HTTPException(409, 'OpenVINO 引擎使用转换后的固定权重')
+    if not MODEL_DIR:
+        raise HTTPException(503, MODEL_ERROR or '模型尚未下载')
+    async with infer_lock:
+        try:
+            r = await asyncio.get_running_loop().run_in_executor(None, _cosy_apply_core, None)
+            return {
+                'ok': True, 'restored': r.get('restored') or [],
+                'reload_required': bool(r.get('reload_required')),
+                'model_dir': MODEL_DIR, 'active': r.get('active'),
+            }
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, str(e)[:500] or e.__class__.__name__)
 
 
 @app.get('/api/settings')

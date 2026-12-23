@@ -147,7 +147,9 @@ def Dataset(data_list_file,
     # map partial arg to padding func
     for i in range(1, len(data_pipeline)):
         if data_pipeline[i].func.__name__ == 'compute_fbank' and gan is True:
-            data_pipeline[i] = partial(data_pipeline[i], token_mel_ratio=0)
+            import inspect
+            if 'token_mel_ratio' in inspect.signature(data_pipeline[i].func).parameters:
+                data_pipeline[i] = partial(data_pipeline[i], token_mel_ratio=0)
         if data_pipeline[i].func.__name__ == 'padding':
             data_pipeline[i] = partial(data_pipeline[i], gan=gan, dpo=dpo)
     for func in data_pipeline:
