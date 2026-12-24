@@ -115,6 +115,39 @@ class TrainingAssetRegistryTests(unittest.TestCase):
         self.assertIsNone(tp.asset_from_job('cosyvoice', {'id': 'x', 'state': 'done', 'artifacts': {}}))
         self.assertIsNone(tp.asset_from_job('index25', {'id': 'x', 'state': 'done', 'artifacts': {'a': 'b'}}))
 
+    def test_asset_model_keys(self):
+        gpt = _touch(os.path.join(self.tmp.name, 'gpt.ckpt'))
+        sovits = _touch(os.path.join(self.tmp.name, 'sv.pth'))
+        tp.record_asset('gsv5', {
+            'id': 'gsvvar', 'state': 'done', 'exp_name': 'g', 'finished_at': 5.0,
+            'params': {'variant': 'v5turbo'},
+            'artifacts': {'gpt': gpt, 'sovits': sovits},
+        })
+        lora = os.path.join(self.tmp.name, 'lora2')
+        _touch(os.path.join(lora, 'lora_config.json'), '{}')
+        _touch(os.path.join(lora, 'lora_weights.safetensors'), 'w')
+        tp.record_asset('voxcpm', {
+            'id': 'voxkey', 'state': 'done', 'exp_name': 'v', 'finished_at': 6.0,
+            'artifacts': {'lora': lora},
+        })
+        cosy = tp.describe_asset({'engine': 'cosyvoice', 'params': {}})
+        self.assertEqual(cosy['base_llm'], 'llm.pt')
+        self.assertEqual(cosy['model_key'], 'llm.pt')
+        rl = tp.describe_asset({'engine': 'cosyvoice', 'base_llm': 'llm.rl.pt'})
+        self.assertEqual(rl['model_key'], 'llm.rl.pt')
+        gsv = tp.list_assets('gsv5')[0]
+        self.assertEqual(gsv['variant'], 'v5turbo')
+        self.assertEqual(gsv['model_key'], 'v5turbo')
+        vox = tp.list_assets('voxcpm')[0]
+        self.assertEqual(vox['model_key'], 'voxcpm2')
+        self.assertEqual(tp.asset_model_key({'engine': 'index25'}), '')
+        cosy_llm = _touch(os.path.join(self.tmp.name, 'cosy-llm.pt'), 'llm')
+        cosy_job = {
+            'id': 'cosykey', 'state': 'done', 'params': {}, 'base_llm': 'llm.pt',
+            'artifacts': {'llm': cosy_llm},
+        }
+        self.assertEqual(tp.asset_model_key(tp.asset_from_job('cosyvoice', cosy_job) or {}), 'llm.pt')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -31,9 +31,11 @@ import engines as ext  # noqa: E402
 try:
     import numpy as np
     import torch
+    import torchaudio
 except Exception:  # noqa: BLE001
     np = None
     torch = None
+    torchaudio = None
 
 
 def _frame(payload: bytes) -> bytes:
@@ -557,6 +559,41 @@ class Gsv5WorkerStreamTests(_TempRefMixin, unittest.TestCase):
         self.assertIn('参考文本', body.get('error') or '')
         err.close()
 
+    def test_out_of_range_reference_returns_json_before_headers(self):
+        import wave
+        long_ref = os.path.join(self.ref_dir, 'long.wav')
+        with wave.open(long_ref, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b'\x01\x00' * (16000 * 12))
+        self._install([])
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            _post_json(self.port, {
+                'stream': True, 'text': '你好', 'ref_audio_path': long_ref, 'prompt_text': '样本'})
+        err = ctx.exception
+        self.assertEqual(err.code, 500)
+        self.assertTrue((err.headers.get('Content-Type') or '').startswith('application/json'))
+        body = json.loads(err.read().decode('utf-8'))
+        self.assertIn('3~10', body.get('error') or '')
+        err.close()
+
+    def test_model_error_before_first_fragment_returns_json(self):
+        class BoomTTS:
+            def run(self, inputs):
+                raise RuntimeError('boom ref')
+                yield  # pragma: no cover
+        self.worker.TTS_OBJ = BoomTTS()
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            _post_json(self.port, {
+                'stream': True, 'text': '你好', 'ref_audio_path': self.ref, 'prompt_text': '样本'})
+        err = ctx.exception
+        self.assertEqual(err.code, 500)
+        self.assertTrue((err.headers.get('Content-Type') or '').startswith('application/json'))
+        body = json.loads(err.read().decode('utf-8'))
+        self.assertIn('boom ref', body.get('error') or '')
+        err.close()
+
 
 @unittest.skipIf(torch is None, 'requires project venv with torch')
 class BuildGenProfileTests(_TempRefMixin, unittest.TestCase):
@@ -573,7 +610,7 @@ class BuildGenProfileTests(_TempRefMixin, unittest.TestCase):
         self.dir, self.prompt = self.make_ref('prompt.wav')
         self.voice = {
             'id': 'v', 'name': '测试', 'dir': self.dir, 'prompt_text': '样本',
-            'prompt_lang': 'auto', 'duration': 1.0, 'engine': 'voxcpm',
+            'prompt_lang': 'auto', 'duration': 5.0, 'engine': 'voxcpm',
         }
         p = mock.patch.object(self.ext, 'resolve_config', return_value={'variant': 'v5dev'})
         p.start()
@@ -707,6 +744,91 @@ class BuildGenProfileTests(_TempRefMixin, unittest.TestCase):
                 {'engine': 'voxcpm', 'seed': 55, 'fixed_sentence_seed': False}, 'voxcpm'))
         self.assertEqual([c['seed'] for c in calls], [55, 55])
         self.assertEqual([c['fixed_sentence_seed'] for c in calls], [False, False])
+
+
+class Gsv5ReferenceFitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if torch is None:
+            raise unittest.SkipTest('requires project venv with torch')
+        import app as backend_app
+        cls.app = backend_app
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='gsv5-ref-')
+        self.addCleanup(self.tmp.cleanup)
+        self.old_user = self.app.USER_DIR
+        self.app.USER_DIR = self.tmp.name
+        self.addCleanup(lambda: setattr(self.app, 'USER_DIR', self.old_user))
+
+    def _make_wav(self, seconds, rate=24000):
+        import wave
+        path = os.path.join(self.tmp.name, 'prompt_%s.wav' % seconds)
+        with wave.open(path, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(b'\x01\x00' * int(seconds * rate))
+        return path
+
+    def test_slice_prompt_text_scales_and_keeps_words(self):
+        zh = '在声音的世界里，每一种音色都有自己的温度。' * 3
+        cut = self.app._slice_prompt_text(zh, 0.5)
+        self.assertGreater(len(cut), 10)
+        self.assertLessEqual(len(cut), len(zh) // 2 + 1)
+        en = 'Every voice tells a story and every story has its own warmth.'
+        cut_en = self.app._slice_prompt_text(en, 0.5)
+        self.assertLessEqual(len(cut_en), len(en) // 2 + 1)
+        self.assertFalse(cut_en.endswith(' '))
+        self.assertTrue(en.startswith(cut_en))
+        self.assertEqual(self.app._slice_prompt_text('样本', 1.0), '样本')
+
+    def test_long_reference_is_trimmed_and_cached(self):
+        wav = self._make_wav(12.0)
+        text = '在声音的世界里，每一种音色都有自己的温度。' * 4
+        spec = {'id': 'gsv5', 'name': 'GPT-SoVITS V5', 'prompt_min_seconds': 3,
+                'prompt_max_seconds': 10, 'prompt_auto_trim': True}
+        out, sliced, duration = self.app._fit_reference_for_engine(spec, wav, text)
+        self.assertNotEqual(out, wav)
+        self.assertAlmostEqual(duration, 12.0, places=1)
+        self.assertTrue(os.path.isfile(out))
+        info = torchaudio.info(out)
+        self.assertAlmostEqual(info.num_frames / float(info.sample_rate), 9.9, places=1)
+        self.assertLess(len(sliced), len(text))
+        again, sliced2, _ = self.app._fit_reference_for_engine(spec, wav, text)
+        self.assertEqual(again, out)
+        self.assertEqual(sliced2, sliced)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, 'cache', 'prompt_refs', os.path.basename(out))))
+
+    def test_short_reference_is_rejected_for_gsv5(self):
+        wav = self._make_wav(2.0)
+        spec = {'id': 'gsv5', 'name': 'GPT-SoVITS V5', 'prompt_min_seconds': 3,
+                'prompt_max_seconds': 10, 'prompt_auto_trim': True}
+        with self.assertRaises(Exception) as ctx:
+            self.app._fit_reference_for_engine(spec, wav, '样本')
+        self.assertIn('下限 3', str(ctx.exception))
+
+    def test_build_gen_uses_trimmed_reference_and_text(self):
+        wav = self._make_wav(12.0)
+        d = os.path.dirname(wav)
+        voice = {
+            'id': 'v', 'name': '长样本', 'dir': d, 'prompt_text': '第一句话。第二句话。第三句话。' * 10,
+            'prompt_lang': 'auto', 'duration': 12.0, 'engine': 'gsv5',
+        }
+        os.replace(wav, os.path.join(d, 'prompt.wav'))
+        seen = []
+
+        def fake_stream(eid, payload):
+            seen.append(dict(payload))
+            yield torch.zeros((1, 2), dtype=torch.float32), 48000
+
+        with mock.patch.object(self.app.ext, 'resolve_config', return_value={'variant': 'v5dev'}),                 mock.patch.object(self.app.ext, 'synth_stream', side_effect=fake_stream):
+            list(self.app._build_gen_external('你好', voice, {'engine': 'gsv5'}, 'gsv5'))
+        self.assertEqual(len(seen), 1)
+        payload = seen[0]
+        self.assertNotEqual(payload['ref_audio_path'], os.path.join(d, 'prompt.wav'))
+        self.assertTrue(payload['ref_audio_path'].startswith(os.path.join(self.tmp.name, 'cache')))
+        self.assertLess(len(payload['prompt_text']), len(voice['prompt_text']))
 
 
 class FixedSentenceSeedTests(_TempRefMixin, unittest.TestCase):
@@ -890,6 +1012,16 @@ class ModelsEndpointTests(unittest.TestCase):
         self.assertFalse(out['fixed'])
         self.assertEqual(out['engine'], 'torch')
         self.assertFalse(out['ov_installed'])
+
+    def test_auto_load_target_respects_last_transport(self):
+        fn = self.app._auto_load_target
+        self.assertEqual(fn(True, False, 'local', 'gsv5'), 'gsv5')
+        self.assertEqual(fn(True, False, 'local', 'cosyvoice'), 'cosyvoice')
+        self.assertEqual(fn(False, False, 'local', 'cosyvoice'), '')
+        self.assertEqual(fn(True, True, 'local', 'cosyvoice'), '')
+        self.assertEqual(fn(True, False, 'volc', 'cosyvoice'), '')
+        self.assertEqual(fn(True, False, 'minimax', 'voxcpm'), '')
+        self.assertEqual(fn(True, False, 'local', 'unknown-engine'), '')
 
 
 

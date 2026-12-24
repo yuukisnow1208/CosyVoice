@@ -559,6 +559,7 @@ class CosyTraining(_StreamJob):
                 'lr': lr,
                 'accum_grad': accum,
                 'log_interval': log_interval,
+                'base_llm': 'llm.pt',
             },
             'python': self.python,
             'root': self.root,
@@ -752,6 +753,25 @@ def _norm_path(path: str) -> str:
         return os.path.normcase(path)
 
 
+COSY_BASE_IDS = ('llm.pt', 'llm.rl.pt')
+
+
+def asset_model_key(rec) -> str:
+    """Which base model a training asset belongs to ('' when unknown)."""
+    if not isinstance(rec, dict):
+        return ''
+    engine = str(rec.get('engine') or '')
+    params = rec.get('params') if isinstance(rec.get('params'), dict) else {}
+    if engine == 'cosyvoice':
+        base = str(rec.get('base_llm') or params.get('base_llm') or 'llm.pt').strip()
+        return base if base in COSY_BASE_IDS else 'llm.pt'
+    if engine == 'gsv5':
+        return str(rec.get('variant') or params.get('variant') or '').strip()
+    if engine == 'voxcpm':
+        return 'voxcpm2'
+    return ''
+
+
 def asset_from_job(engine: str, job: dict):
     if not isinstance(job, dict) or job.get('state') != 'done':
         return None
@@ -787,8 +807,15 @@ def asset_from_job(engine: str, job: dict):
         'files': files,
         'targets': [t for t in ('llm', 'flow', 'hifigan') if t in files] if engine == 'cosyvoice' else [],
     }
-    if engine == 'gsv5' and job.get('variant'):
-        rec['variant'] = str(job.get('variant'))
+    if engine == 'cosyvoice':
+        params = job.get('params') if isinstance(job.get('params'), dict) else {}
+        base = str(job.get('base_llm') or params.get('base_llm') or 'llm.pt')
+        rec['base_llm'] = base if base in COSY_BASE_IDS else 'llm.pt'
+    if engine == 'gsv5':
+        params = job.get('params') if isinstance(job.get('params'), dict) else {}
+        variant = str(job.get('variant') or params.get('variant') or '').strip()
+        if variant:
+            rec['variant'] = variant
     ds = job.get('dataset')
     if isinstance(ds, dict):
         keep = {}
@@ -837,6 +864,7 @@ def _legacy_assets() -> list:
                 'finished_at': os.path.getmtime(art_dir),
                 'files': files,
                 'targets': list(files.keys()),
+                'base_llm': 'llm.pt',
                 'legacy': True,
             })
     vox_root = os.path.join(root, 'voxcpm')
@@ -919,6 +947,7 @@ def _sync_legacy_locked(doc: dict, model_dir: str = '') -> dict:
                 'finished_at': os.path.getmtime(fp),
                 'files': {'llm': fp},
                 'targets': ['llm'],
+                'base_llm': 'llm.pt',
                 'legacy': True,
             })
             known.add(rid)
@@ -949,6 +978,12 @@ def get_asset(engine: str, asset_id: str):
 def describe_asset(rec: dict, model_dir: str = '') -> dict:
     out = dict(rec)
     engine = out.get('engine')
+    model_key = asset_model_key(out)
+    out['model_key'] = model_key
+    if engine == 'cosyvoice':
+        out['base_llm'] = model_key
+    elif engine == 'gsv5' and model_key:
+        out['variant'] = model_key
     files = out.get('files') if isinstance(out.get('files'), dict) else {}
     missing = []
     available = []

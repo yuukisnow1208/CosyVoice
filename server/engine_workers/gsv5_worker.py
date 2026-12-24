@@ -112,6 +112,19 @@ def _load(args):
         log('load failed:', repr(e))
 
 
+def _ref_duration(path):
+    try:
+        import wave
+        with wave.open(path, 'rb') as w:
+            rate = w.getframerate() or 0
+            frames = w.getnframes() or 0
+            if rate and frames:
+                return frames / float(rate)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
+
+
 def _prepare(payload):
     """Validate one request and build TTS.run inputs (no model work)."""
     if STATE['state'] != 'ready' or TTS_OBJ is None:
@@ -122,6 +135,9 @@ def _prepare(payload):
     ref = str(payload.get('ref_audio_path') or '')
     if not ref or not os.path.isfile(ref):
         raise RuntimeError('reference audio missing')
+    ref_dur = _ref_duration(ref)
+    if ref_dur and (ref_dur < 3.0 - 1e-3 or ref_dur > 10.0 + 1e-3):
+        raise RuntimeError('参考音频 {:.1f} 秒不符合 GPT-SoVITS V5 的 3~10 秒要求'.format(ref_dur))
     prompt_text = str(payload.get('prompt_text') or '').strip()
     if not prompt_text:
         raise RuntimeError('GPT-SoVITS V5 需要参考文本（请在克隆该音色时填写样本文本）')
@@ -370,19 +386,30 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get('Content-Length') or 0)
             payload = json.loads(self.rfile.read(length).decode('utf-8') or '{}')
             if payload.get('stream'):
-                # Validation runs before headers so bad requests still get JSON.
+                # Validation and the first fragment happen before headers, so
+                # prompt/reference errors surface as JSON instead of an interrupted stream.
                 inputs, meta = _prepare(payload)
                 inputs = dict(inputs)
                 inputs['streaming_mode'] = False
                 inputs['return_fragment'] = True
                 sr = int(STATE.get('sample_rate') or 48000)
+                gen = _stream_chunks(inputs, meta)
+                try:
+                    first = next(gen)
+                except StopIteration:
+                    first = None
+                if not first:
+                    raise RuntimeError('model returned no audio')
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/octet-stream')
                 self.send_header('X-Sample-Rate', str(sr))
                 self.send_header('Connection', 'close')
                 self.end_headers()
                 headers_sent = True
-                for pcm in _stream_chunks(inputs, meta):
+                self.wfile.write(len(first).to_bytes(4, 'big'))
+                self.wfile.write(first)
+                self.wfile.flush()
+                for pcm in gen:
                     if not pcm:
                         continue
                     self.wfile.write(len(pcm).to_bytes(4, 'big'))

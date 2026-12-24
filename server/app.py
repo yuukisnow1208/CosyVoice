@@ -15,6 +15,7 @@ FastAPI service wrapping the CosyVoice3 AutoModel (RL weights):
 Run:  python server/app.py  (from repo root, inside the project venv)
 """
 import asyncio
+import hashlib
 import json
 import os
 import random
@@ -502,6 +503,9 @@ def settings_path() -> str:
 
 
 auto_load = True
+# Where the user last synthesized: 'local' or a cloud engine id. Used only to
+# decide whether startup should warm the last local model.
+last_transport = 'local'
 # Measured on an RTX 4070: fp16 autocast is 7% *slower* than fp32 here, because a
 # 0.5B model is launch-bound rather than math-bound. Kept as an opt-in for cards
 # where the trade-off may differ, but off by default.
@@ -515,7 +519,7 @@ last_ov_kind = 'ov-igpu'
 
 
 def load_settings() -> None:
-    global keep_mode, device_pref, auto_load, torch_fp16, engine_explicit, local_engine, last_ov_kind
+    global keep_mode, device_pref, auto_load, torch_fp16, engine_explicit, local_engine, last_ov_kind, last_transport
     try:
         with open(settings_path(), encoding='utf-8') as f:
             s = json.load(f)
@@ -530,6 +534,9 @@ def load_settings() -> None:
             last_ov_kind = s['last_ov_kind']
         torch_fp16 = bool(s.get('torch_fp16', False))
         auto_load = bool(s.get('auto_load', True))
+        lt = s.get('last_transport')
+        if lt in ('local', 'volc', 'ali', 'minimax'):
+            last_transport = lt
         le = s.get('local_engine')
         if isinstance(le, str) and le in ext.SPEC_BY_ID:
             local_engine = le
@@ -550,6 +557,7 @@ def save_settings() -> None:
     existing['last_ov_kind'] = last_ov_kind
     existing['torch_fp16'] = torch_fp16
     existing['auto_load'] = auto_load
+    existing['last_transport'] = last_transport
     existing['local_engine'] = local_engine
     with open(settings_path(), 'w', encoding='utf-8') as f:
         json.dump(existing, f)
@@ -1021,6 +1029,31 @@ def prepare_external(eid: str) -> None:
     ext.ensure_worker(eid)
 
 
+def _auto_load_target(auto: bool, lazy: bool, transport: str, eid: str) -> str:
+    """What startup should warm: '' when disabled or last used cloud, else engine id."""
+    if not auto or lazy:
+        return ''
+    if str(transport or 'local') != 'local':
+        return ''
+    return eid if eid in ext.SPEC_BY_ID else ''
+
+
+async def warm_external_engine(eid: str) -> None:
+    """Warm the last selected external engine in the background without fallback."""
+    try:
+        loop = asyncio.get_running_loop()
+        st = await loop.run_in_executor(None, ext.status, eid)
+        if not (st.get('installed') and not st.get('needs_env')):
+            print('auto-load skipped: {} is not installed'.format(eid), flush=True)
+            return
+        if local_engine != eid:
+            return
+        print('auto-loading local engine:', eid, flush=True)
+        await loop.run_in_executor(None, prepare_external, eid)
+    except Exception as e:  # noqa: BLE001
+        print('auto-load failed for {}: {}'.format(eid, e), flush=True)
+
+
 def resolve_engine(p: dict, v: dict = None) -> str:
     """Pick the local engine for one request: explicit > voice > selected default."""
     eid = (p or {}).get('engine') or ''
@@ -1076,13 +1109,16 @@ async def startup():
             and not MODEL_DIR and eng.ov_model_dir('')):
         engine.kind = 'ov-cpu'
         print('default engine: ov-cpu (no CUDA, no .pt weights, IR drop found)', flush=True)
-    if local_engine != 'cosyvoice':
-        print('local engine selected:', local_engine, '(CosyVoice warm-up skipped)', flush=True)
-    elif LAZY:
+    target = _auto_load_target(auto_load, LAZY, last_transport, local_engine)
+    if not auto_load or LAZY:
         print('lazy mode: model will load on first use / explicit request', flush=True)
-    else:
+    elif not target:
+        print('last used cloud engine ({}); local warm-up skipped'.format(last_transport), flush=True)
+    elif target == 'cosyvoice':
         # fire and forget: uvicorn binds and /api/health answers right away
         asyncio.get_running_loop().create_task(warm_model())
+    else:
+        asyncio.get_running_loop().create_task(warm_external_engine(target))
     asyncio.get_running_loop().create_task(residency_task())
 
 
@@ -1312,6 +1348,62 @@ def _cosy_base_llm(state=None, prefer: str = '') -> str:
     return ''
 
 
+def _cosy_model_key(cur: str = '') -> str:
+    """Which base LLM the selected CosyVoice3 model uses (Base/RL/OV)."""
+    if engine.is_ov:
+        return 'ov'
+    cur = str(cur if cur else globals().get('current_model_id', '') or '')
+    state = training_ops.get_active_state('cosyvoice') or {}
+    if cur in ('llm.pt', 'llm.rl.pt'):
+        return cur
+    assets = training_ops.list_assets('cosyvoice', MODEL_DIR) if MODEL_DIR else []
+    if cur.startswith('llm.trained-'):
+        tok = cur[len('llm.trained-'):-len('.pt')]
+        asset = next((a for a in assets if _cosy_asset_token(a) == tok), None)
+        if asset:
+            key = training_ops.asset_model_key(asset)
+            if key in ('llm.pt', 'llm.rl.pt'):
+                return key
+        base = str(state.get('base_llm') or '')
+        if base in ('llm.pt', 'llm.rl.pt'):
+            return base
+    if not cur:
+        try:
+            with open(model_state_path(), encoding='utf-8') as f:
+                saved = str(json.load(f).get('model_id') or '')
+        except Exception:  # noqa: BLE001
+            saved = ''
+        if saved in ('llm.pt', 'llm.rl.pt'):
+            return saved
+        if saved.startswith('llm.trained-'):
+            tok = saved[len('llm.trained-'):-len('.pt')]
+            asset = next((a for a in assets if _cosy_asset_token(a) == tok), None)
+            if asset:
+                key = training_ops.asset_model_key(asset)
+                if key in ('llm.pt', 'llm.rl.pt'):
+                    return key
+        base = str(state.get('base_llm') or '')
+        if base in ('llm.pt', 'llm.rl.pt'):
+            return base
+        return 'llm.rl.pt'
+    base = str(state.get('base_llm') or '')
+    return base if base in ('llm.pt', 'llm.rl.pt') else 'llm.pt'
+
+
+def _current_model_key(eid: str) -> str:
+    if eid == 'cosyvoice':
+        return _cosy_model_key()
+    if eid == 'gsv5':
+        try:
+            cfg = ext.resolve_config('gsv5')
+            return str(cfg.get('variant') or (ext.SPEC_BY_ID.get('gsv5', {}).get('default_variant') or ''))
+        except Exception:  # noqa: BLE001
+            return ''
+    if eid == 'voxcpm':
+        return 'voxcpm2'
+    return ''
+
+
 def _cosy_active() -> dict:
     cur = globals().get('current_model_id', '')
     assets = training_ops.list_assets('cosyvoice', MODEL_DIR)
@@ -1319,10 +1411,11 @@ def _cosy_active() -> dict:
     base = {
         'engine': 'cosyvoice', 'kind': 'base', 'asset_id': '', 'name': '原始权重',
         'targets': [], 'detail': 'Base / RL 基线', 'variant': engine.kind,
+        'model_key': _cosy_model_key(cur),
     }
     if engine.is_ov:
         return {**base, 'kind': 'base', 'name': 'OpenVINO 固定权重', 'detail': 'OpenVINO 引擎不支持训练权重',
-                'variant': engine.kind}
+                'variant': engine.kind, 'model_key': 'ov'}
     aid = str(state.get('asset_id') or '')
     targets = [t for t in (state.get('targets') or []) if t in ('llm', 'flow', 'hifigan')]
     if aid and targets:
@@ -1479,6 +1572,11 @@ def _cosy_apply_core(asset_id):
     asset = training_ops.describe_asset(rec, MODEL_DIR)
     if not asset.get('ready'):
         raise HTTPException(400, '训练权重文件缺失：{}'.format('、'.join(asset.get('missing') or [])))
+    cur_key = _cosy_model_key(cur)
+    asset_key = training_ops.asset_model_key(asset)
+    if asset_key != cur_key:
+        raise HTTPException(409, '权重与当前模型不匹配：该训练权重适用于 {}，当前为 {}'.format(
+            'Base' if asset_key == 'llm.pt' else 'RL', 'Base' if cur_key == 'llm.pt' else 'RL'))
     files = asset.get('resolved_files') or {}
     targets = [t for t in ('llm', 'flow', 'hifigan') if t in (asset.get('targets') or [])]
 
@@ -1580,13 +1678,18 @@ def _external_activate_core(eid: str, asset_id):
         if eid == 'gsv5':
             if not files.get('gpt') or not files.get('sovits'):
                 raise HTTPException(400, '训练资产缺少 GPT 或 SoVITS 权重')
+            spec = ext.SPEC_BY_ID.get(eid) or {}
+            asset_variant = training_ops.asset_model_key(asset)
+            if not asset_variant:
+                raise HTTPException(400, '训练资产的底模版本未标注，无法确认对应的 GPT-SoVITS V5 模型')
+            if asset_variant not in (spec.get('variants') or []):
+                raise HTTPException(400, '训练资产的底模版本无效：{}'.format(asset_variant))
+            cur_variant = _current_model_key(eid)
+            if asset_variant != cur_variant:
+                labels = {v.get('id'): v.get('label') or v.get('id') for v in (spec.get('variant_options') or [])}
+                raise HTTPException(409, '权重与当前模型不匹配：该训练权重适用于 {}，当前为 {}'.format(
+                    labels.get(asset_variant, asset_variant), labels.get(cur_variant, cur_variant)))
             patch = {'gpt_weights': files['gpt'], 'sovits_weights': files['sovits']}
-            variant = str(asset.get('variant') or '').strip()
-            if variant:
-                spec = ext.SPEC_BY_ID.get(eid) or {}
-                if variant not in (spec.get('variants') or []):
-                    raise HTTPException(400, '训练资产的底模版本无效：{}'.format(variant))
-                patch['variant'] = variant
         elif eid == 'voxcpm':
             if not files.get('lora'):
                 raise HTTPException(400, '训练资产缺少 LoRA 目录')
@@ -1641,12 +1744,19 @@ def training_assets(engine_id: str = ''):
     training_ops.sync_hub_assets(training_hub, MODEL_DIR)
     if eid:
         assets = [] if eid == 'index25' else training_ops.list_assets(eid, MODEL_DIR)
+        cur_key = _current_model_key(eid) if eid != 'index25' else ''
+        for a in assets:
+            a['compatible'] = bool(cur_key) and training_ops.asset_model_key(a) == cur_key
         return {'assets': assets, 'active': _active_for_engine(eid) if eid != 'index25' else {
             'engine': eid, 'kind': 'base', 'asset_id': '', 'name': '原始权重', 'detail': '', 'targets': [],
-        }}
+        }, 'current_model_key': cur_key}
     assets = training_ops.list_assets('', MODEL_DIR)
+    keys = {e: _current_model_key(e) for e in ('cosyvoice', 'gsv5', 'voxcpm')}
+    for a in assets:
+        key = keys.get(a.get('engine'), '')
+        a['compatible'] = bool(key) and training_ops.asset_model_key(a) == key
     active = {e: _active_for_engine(e) for e in ('cosyvoice', 'gsv5', 'voxcpm')}
-    return {'assets': assets, 'active': active}
+    return {'assets': assets, 'active': active, 'current_model_keys': keys}
 
 
 @app.post('/api/training/{engine_id}/activate')
@@ -1658,6 +1768,9 @@ async def training_activate(engine_id: str, body: dict = None):
         raise HTTPException(400, '不支持的引擎')
     if training_hub.active():
         raise HTTPException(409, '训练进行中，暂不能切换权重')
+    if local_engine != eid:
+        name = (ext.SPEC_BY_ID.get(eid) or {}).get('name') or eid
+        raise HTTPException(409, '请先切换到 {} 后再使用该模型的权重'.format(name))
     training_ops.sync_hub_assets(training_hub, MODEL_DIR)
     payload = body if isinstance(body, dict) else {}
     raw = payload.get('asset_id')
@@ -1751,6 +1864,8 @@ async def cosyvoice_training_apply(body: dict = None):
     targets = [t for t in ('llm', 'flow', 'hifigan') if t in [str(x).strip().lower() for x in (raw_targets or [])]]
     if not targets:
         raise HTTPException(400, '请选择要应用的权重')
+    if local_engine != 'cosyvoice':
+        raise HTTPException(409, '请先切换到 CosyVoice3 后再使用该模型的权重')
     if engine.is_ov:
         raise HTTPException(409, 'OpenVINO 引擎使用转换后的固定权重，不能应用训练权重')
     if not MODEL_DIR:
@@ -1761,6 +1876,14 @@ async def cosyvoice_training_apply(body: dict = None):
         job = training_hub.latest('cosyvoice')
     if not job or job.get('state') != 'done':
         raise HTTPException(409, '训练任务尚未完成')
+    params = job.get('params') if isinstance(job.get('params'), dict) else {}
+    job_base = str(job.get('base_llm') or params.get('base_llm') or 'llm.pt')
+    if job_base not in training_ops.COSY_BASE_IDS:
+        job_base = 'llm.pt'
+    cur_key = _cosy_model_key()
+    if job_base != cur_key:
+        raise HTTPException(409, '权重与当前模型不匹配：该训练任务基于 {}，当前为 {}'.format(
+            'Base' if job_base == 'llm.pt' else 'RL', 'Base' if cur_key == 'llm.pt' else 'RL'))
     training_ops.record_asset('cosyvoice', job)
     artifacts = job.get('artifacts') or {}
     job_id = str(job.get('id') or 'job')
@@ -1826,6 +1949,8 @@ async def cosyvoice_training_apply(body: dict = None):
 
 @app.post('/api/training/cosyvoice/restore')
 async def cosyvoice_training_restore():
+    if local_engine != 'cosyvoice':
+        raise HTTPException(409, '请先切换到 CosyVoice3 后再使用该模型的权重')
     if engine.is_ov:
         raise HTTPException(409, 'OpenVINO 引擎使用转换后的固定权重')
     if not MODEL_DIR:
@@ -1854,6 +1979,7 @@ def get_settings():
         'active_device': engine.device if engine.is_ov else resolve_device(device_pref).type,
         'devices': available_devices(),
         'auto_load': auto_load,
+        'last_transport': last_transport,
         'model_loaded': model is not None,
         # engine selection: what is running, and what this box can actually run
         'engine': engine.kind,
@@ -1869,10 +1995,17 @@ def get_settings():
 
 @app.post('/api/settings')
 async def set_settings(body: dict):
-    global keep_mode, auto_load, local_engine, warmup
+    global keep_mode, auto_load, local_engine, warmup, last_transport
     if 'auto_load' in body:
         auto_load = bool(body['auto_load'])
         save_settings()
+    if 'last_transport' in body:
+        lt = str(body.get('last_transport') or '')
+        if lt not in ('local', 'volc', 'ali', 'minimax'):
+            raise HTTPException(400, 'last_transport must be local | volc | ali | minimax')
+        if lt != last_transport:
+            last_transport = lt
+            save_settings()
     mode = body.get('keep_mode')
     device = body.get('device')
     wanted_engine = body.get('engine')
@@ -1931,6 +2064,7 @@ async def set_settings(body: dict):
             await asyncio.get_running_loop().run_in_executor(None, apply_device, device)
     return {'keep_mode': keep_mode, 'resident': resident, 'device': device_pref,
             'active_device': engine.device if engine.is_ov else resolve_device(device_pref).type,
+            'auto_load': auto_load, 'last_transport': last_transport,
             'local_engine': local_engine, 'local_engines': ext.status_by_id(),
             **engine.describe()}
 
@@ -2337,6 +2471,77 @@ def _resolve_worker_payload(spec: dict, p: dict, v: dict, cfg: dict) -> dict:
     return out
 
 
+def _prompt_audio_seconds(path: str) -> float:
+    try:
+        info = torchaudio.info(path)
+        if info.num_frames and info.sample_rate:
+            return float(info.num_frames) / float(info.sample_rate)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import soundfile as sf
+        info = sf.info(path)
+        if info.frames and info.samplerate:
+            return float(info.frames) / float(info.samplerate)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
+
+
+def _slice_prompt_text(text: str, ratio: float) -> str:
+    """Approximate transcript slice matching a trimmed reference clip."""
+    s = (text or '').strip()
+    if not s or ratio >= 0.995:
+        return s
+    target = max(1, min(len(s), int(round(len(s) * max(0.05, ratio)))))
+    cut = s[:target]
+    if target < len(s) and s[target - 1].isalnum() and s[target].isalnum():
+        idx = max(cut.rfind(' '), cut.rfind(chr(9)), cut.rfind(chr(10)))
+        if idx >= max(1, int(target * 0.6)):
+            cut = cut[:idx]
+    return cut.strip() or s[:target]
+
+
+def _fit_reference_for_engine(spec: dict, prompt_wav: str, prompt_text: str,
+                              duration_hint: float = 0.0):
+    """Honor a worker's true reference limits, deriving a trimmed clip when allowed.
+
+    GPT-SoVITS V5 rejects references outside 3~10 seconds in upstream TTS.py;
+    voices shared with longer engines are cached at <=10 s with a proportional
+    transcript slice so they still synthesize instead of failing mid-request.
+    """
+    max_sec = float(spec.get('prompt_max_seconds') or 15)
+    min_sec = float(spec.get('prompt_min_seconds') or 0)
+    name = spec.get('name') or spec.get('id') or ''
+    duration = _prompt_audio_seconds(prompt_wav) or float(duration_hint or 0)
+    if duration > 0 and min_sec > 0 and duration < min_sec - 0.05:
+        raise HTTPException(400, '参考音频 {:.1f} 秒，低于 {} 下限 {} 秒'.format(
+            round(duration, 1), name, int(min_sec)))
+    if not spec.get('prompt_auto_trim'):
+        if duration > max_sec + 0.05:
+            raise HTTPException(400, '参考音频 {} 秒，超过 {} 上限 {} 秒'.format(
+                round(duration, 1), name, int(max_sec)))
+        return prompt_wav, prompt_text, duration
+    trim_sec = max(1.0, max_sec - 0.1)
+    if duration <= trim_sec + 0.001:
+        return prompt_wav, prompt_text, duration
+    cache_dir = os.path.join(USER_DIR, 'cache', 'prompt_refs')
+    os.makedirs(cache_dir, exist_ok=True)
+    st = os.stat(prompt_wav)
+    key = hashlib.sha1('{}|{}|{}|{:.2f}'.format(
+        os.path.abspath(prompt_wav), st.st_size, st.st_mtime_ns, trim_sec).encode('utf-8')).hexdigest()[:24]
+    trimmed = os.path.join(cache_dir, key + '.wav')
+    if not os.path.isfile(trimmed):
+        wav, sr = torchaudio.load(prompt_wav)
+        if wav.shape[0] > 1:
+            wav = wav.mean(dim=0, keepdim=True)
+        wav = wav[:, :max(1, int(trim_sec * sr))]
+        tmp = '{}.{}.tmp.wav'.format(trimmed[:-4], os.getpid())
+        torchaudio.save(tmp, wav, sr)
+        os.replace(tmp, trimmed)
+    return trimmed, _slice_prompt_text(prompt_text, trim_sec / duration), duration
+
+
 def _external_no_ref(eid: str, p: dict) -> bool:
     """VoxCPM2 can synthesize without a reference clip in design/basic modes."""
     return eid == 'voxcpm' and (p.get('mode') or 'clone') in ('design', 'basic')
@@ -2388,11 +2593,8 @@ def _build_gen_external(text: str, v: dict, p: dict, eid: str):
             raise HTTPException(400, '{} 需要参考文本，请在声音克隆时填写样本文本'.format(spec['name']))
         if mode == 'ultimate' and not prompt_text:
             raise HTTPException(400, '极致克隆需要参考文本，请在声音克隆时填写样本文本')
-        max_sec = int(spec.get('prompt_max_seconds') or 15)
-        duration = float(v.get('duration') or 0)
-        if duration > max_sec + 0.05:
-            raise HTTPException(400, '参考音频 {} 秒，超过 {} 上限 {} 秒'.format(
-                round(duration, 1), spec.get('name') or eid, max_sec))
+        prompt_wav, prompt_text, _ref_duration = _fit_reference_for_engine(
+            spec, prompt_wav, prompt_text, float(v.get('duration') or 0))
     emo_audio = str(p.get('emo_audio_prompt') or '').strip()
     if emo_audio and not os.path.isfile(emo_audio):
         raise HTTPException(400, '情感参考音频文件不存在')
@@ -3527,13 +3729,18 @@ async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name:
     if resampled:
         speech = torchaudio.functional.resample(speech, sr, ref_rate)
     seconds = speech.shape[1] / ref_rate
+    min_sec = max(2, int(spec.get('prompt_min_seconds') or 0))
     max_sec = int(spec.get('prompt_max_seconds') or 15)
-    if seconds < 2:
+    if seconds < min_sec:
         os.remove(tmp)
-        raise HTTPException(400, 'audio too short: please provide 3-{} seconds of clean speech'.format(max_sec))
-    truncated = seconds > max_sec
+        raise HTTPException(400, 'audio too short: please provide {}-{} seconds of clean speech'.format(min_sec, max_sec))
+    trim_limit = max(1.0, max_sec - 0.1) if spec.get('prompt_auto_trim') else float(max_sec)
+    truncated = seconds > trim_limit
+    stored_prompt_text = prompt_text.strip()
     if truncated:
-        speech = speech[:, :int(max_sec * ref_rate)]
+        speech = speech[:, :int(trim_limit * ref_rate)]
+        if spec.get('prompt_auto_trim'):
+            stored_prompt_text = _slice_prompt_text(stored_prompt_text, trim_limit / seconds) or stored_prompt_text
     print('[clone] engine={} decoded {}s via {} (sr={})'.format(eid, round(seconds, 2), decoder, sr), flush=True)
     torchaudio.save(os.path.join(vdir, 'prompt.wav'), speech, ref_rate)
     torchaudio.save(os.path.join(vdir, 'sample.wav'), speech, ref_rate)
@@ -3542,7 +3749,7 @@ async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name:
         'id': vid, 'name': name.strip() or '我的音色',
         'tags': [t for t in tags.replace(',', ' ').split() if t][:4] or ['克隆'],
         'hue': int(time.time()) % 360, 'art': 'rings', 'cat': 'user',
-        'prompt_text': prompt_text.strip(),
+        'prompt_text': stored_prompt_text,
         'engine': eid,
         'prompt_lang': (prompt_lang or 'auto').strip().lower() or 'auto',
         'duration': round(speech.shape[1] / ref_rate, 2),
