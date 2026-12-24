@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.request
 
+import jsonio
 from synth_profiles import iter_pcm_frames
 
 WORKER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'engine_workers')
@@ -40,13 +41,9 @@ def _manifest_candidates():
 
 def _load_manifest() -> dict:
     for path in _manifest_candidates():
-        try:
-            with open(path, encoding='utf-8') as f:
-                data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get('local'), list):
-                return data
-        except Exception:  # noqa: BLE001
-            continue
+        data = jsonio.read_json(path, None)
+        if isinstance(data, dict) and isinstance(data.get('local'), list):
+            return data
     return {'schema': 1, 'local': [], 'cloud': []}
 
 
@@ -101,7 +98,8 @@ class EngineUnavailable(RuntimeError):
 
 
 def user_dir() -> str:
-    return os.environ.get('COSYVOICE_USER_DIR', 'E:/CosyVoice3/studio/data')
+    return os.environ.get('COSYVOICE_USER_DIR') or os.path.normpath(
+        os.path.join(_SERVER_DIR, '..', '..', 'studio', 'data'))
 
 
 def engines_root() -> str:
@@ -109,12 +107,8 @@ def engines_root() -> str:
 
 
 def _overrides() -> dict:
-    try:
-        with open(os.path.join(user_dir(), 'engines.json'), encoding='utf-8') as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:  # noqa: BLE001
-        return {}
+    data = jsonio.read_json(os.path.join(user_dir(), 'engines.json'), {})
+    return data if isinstance(data, dict) else {}
 
 
 def _env_path(eid: str, key: str) -> str:

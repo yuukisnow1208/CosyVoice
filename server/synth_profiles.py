@@ -84,7 +84,8 @@ def native_pause_params(engine_id: str, sentence_pause: float) -> dict:
 # annotations such as <词|zhong4> (no ASCII name), bracket tokens never match
 # plain bracket text like [1] or [注].
 _KNOWN_TOKENS = {
-    '[breath]', '[laughter]', '[sigh]', '[cough]', '[noise]', '[lipsmack]',
+    '[breath]', '[quick_breath]', '[laughter]', '[sigh]', '[cough]', '[noise]',
+    '[lipsmack]', '[clucking]', '[accent]', '[hissing]', '[vocalized-noise]', '[mn]',
     '<strong>', '</strong>', '<laughter>', '</laughter>',
     '[happy]', '[commanding]', '[indifferent]', '[excited]', '[pleading]',
     '[very low pitch]', '[bored]', '[reassuring]', '[low pitch]', '[sad]',

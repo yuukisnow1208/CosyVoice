@@ -17,6 +17,7 @@ Run:  python server/app.py  (from repo root, inside the project venv)
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import random
 import re
@@ -34,7 +35,10 @@ import torchaudio
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+
+import auth_guard
+import jsonio
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -86,8 +90,7 @@ def find_model_dir() -> str:
         return env
     roots = [
         os.path.join(ROOT, 'pretrained_models'),
-        'E:/CosyVoice3/CosyVoice/pretrained_models',
-        os.path.join(os.environ.get('LOCALAPPDATA', ''), 'CosyVoiceStudio', 'models'),
+        os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'CosyVoiceStudio', 'models'),
     ]
     for name in MODEL_DIR_NAMES:
         for root in roots:
@@ -97,7 +100,7 @@ def find_model_dir() -> str:
     raise RuntimeError(
         '未找到 CosyVoice3 模型目录（需包含 cosyvoice3.yaml）。'
         '可选位置：安装目录 resources/backend/pretrained_models/、'
-        'E:/CosyVoice3/CosyVoice/pretrained_models/、'
+        '代码目录 pretrained_models/、'
         '或 %%LOCALAPPDATA%%/CosyVoiceStudio/models/ 下的 '
         + ' 或 '.join(MODEL_DIR_NAMES)
         + '，也可用环境变量 COSYVOICE_MODEL_DIR 指定。')
@@ -121,9 +124,14 @@ except RuntimeError as _e:  # noqa: BLE001
     MODEL_ERROR = str(_e)
     print('[model] not found, server starts in model-less mode:', _e, flush=True)
 training_hub = training_ops.TrainingHub(MODEL_DIR, ROOT, sys.executable, gsv=gsv_training)
-VOICE_DIR = os.environ.get('COSYVOICE_VOICE_DIR', 'E:/CosyVoice3/studio/resources/voices')
-USER_DIR = os.environ.get('COSYVOICE_USER_DIR', 'E:/CosyVoice3/studio/data')
+VOICE_DIR = os.environ.get('COSYVOICE_VOICE_DIR') or os.path.normpath(
+    os.path.join(ROOT, '..', 'studio', 'resources', 'voices'))
+USER_DIR = os.environ.get('COSYVOICE_USER_DIR') or os.path.normpath(
+    os.path.join(ROOT, '..', 'studio', 'data'))
 PORT = int(os.environ.get('COSYVOICE_PORT', '51701'))
+# Per-install nonce shared with the Electron shell (settings-independent so a
+# reused backend process keeps accepting the renderer after an app restart).
+CLIENT_TOKEN = os.environ.get('COSYVOICE_CLIENT_TOKEN', '').strip()
 
 SYS_PROMPT = 'You are a helpful assistant.'
 EOP = '<|endofprompt|>'
@@ -204,37 +212,32 @@ service_cfg = {
 
 
 def load_service_cfg() -> None:
+    s = jsonio.read_json(settings_path(), None)
+    if not isinstance(s, dict):
+        return
+    # migrate pre-0.3.45 configs: the old `listen` switch folded into
+    # tts_enabled (open to LAN meant listen=lan AND tts_enabled on)
+    if 'listen' in s:
+        service_cfg['tts_enabled'] = bool(s.get('tts_enabled', False)) and s['listen'] == 'lan'
+    else:
+        service_cfg['tts_enabled'] = bool(s.get('tts_enabled', False))
+    service_cfg['api_key'] = str(s.get('api_key', '') or '').strip()
+    service_cfg['auth_enabled'] = bool(s.get('auth_enabled', False)) and bool(service_cfg['api_key'])
+    service_cfg['default_voice_id'] = s.get('default_voice_id', '')
     try:
-        with open(settings_path(), encoding='utf-8') as f:
-            s = json.load(f)
-        # migrate pre-0.3.45 configs: the old `listen` switch folded into
-        # tts_enabled (open to LAN meant listen=lan AND tts_enabled on)
-        if 'listen' in s:
-            service_cfg['tts_enabled'] = bool(s.get('tts_enabled', False)) and s['listen'] == 'lan'
-        else:
-            service_cfg['tts_enabled'] = bool(s.get('tts_enabled', False))
-        service_cfg['api_key'] = s.get('api_key', '')
-        service_cfg['auth_enabled'] = bool(s.get('auth_enabled', False))
-        service_cfg['default_voice_id'] = s.get('default_voice_id', '')
-        try:
-            p = int(s.get('port', PORT))
-            if 1024 <= p <= 65535:
-                service_cfg['port'] = p
-        except (TypeError, ValueError):
-            pass
-        gd = s.get('gen_defaults')
-        if isinstance(gd, dict):
-            service_cfg['gen_defaults'].update(gd)
-    except Exception:  # noqa: BLE001
+        p = int(s.get('port', PORT))
+        if 1024 <= p <= 65535:
+            service_cfg['port'] = p
+    except (TypeError, ValueError):
         pass
+    gd = s.get('gen_defaults')
+    if isinstance(gd, dict):
+        service_cfg['gen_defaults'].update(gd)
 
 
 def save_service_cfg() -> None:
-    existing = {}
-    try:
-        with open(settings_path(), encoding='utf-8') as f:
-            existing = json.load(f)
-    except Exception:  # noqa: BLE001
+    existing = jsonio.read_json(settings_path(), {})
+    if not isinstance(existing, dict):
         existing = {}
     existing.pop('listen', None)  # retired key: keep migrating only once
     existing.update({
@@ -245,8 +248,7 @@ def save_service_cfg() -> None:
         'port': service_cfg['port'],
         'gen_defaults': service_cfg['gen_defaults'],
     })
-    with open(settings_path(), 'w', encoding='utf-8') as f:
-        json.dump(existing, f, ensure_ascii=False, indent=2)
+    jsonio.write_json_atomic(settings_path(), existing, indent=2)
 
 
 # synthesis log (external + local requests), newest first, in-memory
@@ -256,7 +258,32 @@ SYNTH_LOG_MAX = 200
 
 def is_local_ip(ip: str) -> bool:
     """Requests coming from this machine (the Studio app itself, local tools)."""
-    return ip in ('127.0.0.1', '::1', 'localhost')
+    return auth_guard.is_loopback(ip)
+
+
+@app.middleware('http')
+async def auth_middleware(request, call_next):
+    headers = request.headers
+    client = getattr(request.client, 'host', '') if request.client else ''
+    decision = auth_guard.http_decision(
+        client_ip=client,
+        host=headers.get('host', ''),
+        origin=headers.get('origin', ''),
+        method=request.method,
+        path=request.url.path,
+        app_token_ok=auth_guard.tokens_match(headers.get(auth_guard.CLIENT_HEADER, ''), CLIENT_TOKEN),
+        auth_enabled=service_cfg['auth_enabled'],
+        api_key_configured=bool(service_cfg['api_key']),
+        api_key_ok=auth_guard.request_key_ok(
+            headers.get('authorization', ''),
+            request.query_params.get('token', ''),
+            service_cfg['api_key'],
+        ),
+    )
+    if decision is not None:
+        status, detail = decision
+        return JSONResponse({'detail': detail}, status_code=status)
+    return await call_next(request)
 
 
 def log_synth_start(ip: str, voice_name: str, text: str) -> dict:
@@ -284,28 +311,6 @@ def lan_ip() -> str:
             return '127.0.0.1'
 
 
-OPEN_PATHS = ('/api/health', '/api/service')
-
-
-@app.middleware('http')
-async def auth_middleware(request, call_next):
-    if service_cfg['auth_enabled'] and service_cfg['api_key']:
-        client = getattr(request.client, 'host', '') if request.client else ''
-        loopback = client in ('127.0.0.1', '::1')
-        path = request.url.path
-        if path.startswith('/api') and not loopback \
-                and not any(path.startswith(p) for p in OPEN_PATHS):
-            auth = request.headers.get('authorization', '')
-            token = request.query_params.get('token', '')
-            key = service_cfg['api_key']
-            if auth != 'Bearer {}'.format(key) and token != key:
-                return JSONResponse({'detail': 'unauthorized: missing or invalid API key'}, status_code=401)
-    return await call_next(request)
-
-
-from fastapi.responses import JSONResponse  # noqa: E402
-
-
 @app.get('/api/service')
 def get_service():
     ip = lan_ip()
@@ -329,6 +334,12 @@ def get_service():
 
 @app.post('/api/service')
 async def set_service(body: dict):
+    try:
+        new_key, new_auth = auth_guard.resolve_service_auth(
+            service_cfg['api_key'], service_cfg['auth_enabled'], body,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     restart = False
     if 'tts_enabled' in body:
         val = bool(body['tts_enabled'])
@@ -343,9 +354,9 @@ async def set_service(body: dict):
             restart = True
             service_cfg['tts_enabled'] = val
     if 'api_key' in body:
-        service_cfg['api_key'] = str(body['api_key'] or '').strip()
+        service_cfg['api_key'] = new_key
     if 'auth_enabled' in body:
-        service_cfg['auth_enabled'] = bool(body['auth_enabled'])
+        service_cfg['auth_enabled'] = new_auth
     if 'default_voice_id' in body:
         service_cfg['default_voice_id'] = str(body['default_voice_id'] or '')
     if 'port' in body:
@@ -520,36 +531,31 @@ last_ov_kind = 'ov-igpu'
 
 def load_settings() -> None:
     global keep_mode, device_pref, auto_load, torch_fp16, engine_explicit, local_engine, last_ov_kind, last_transport
-    try:
-        with open(settings_path(), encoding='utf-8') as f:
-            s = json.load(f)
-        if s.get('keep_mode') in ('always', 'idle', 'on_use'):
-            keep_mode = s['keep_mode']
-        if s.get('device') in ('auto', 'cuda', 'cpu'):
-            device_pref = s['device']
-        if s.get('engine') in eng.ENGINE_KINDS:
-            engine.kind = s['engine']
-            engine_explicit = True
-        if s.get('last_ov_kind') in eng.ENGINE_KINDS and eng.is_ov(s.get('last_ov_kind')):
-            last_ov_kind = s['last_ov_kind']
-        torch_fp16 = bool(s.get('torch_fp16', False))
-        auto_load = bool(s.get('auto_load', True))
-        lt = s.get('last_transport')
-        if lt in ('local', 'volc', 'ali', 'minimax'):
-            last_transport = lt
-        le = s.get('local_engine')
-        if isinstance(le, str) and le in ext.SPEC_BY_ID:
-            local_engine = le
-    except Exception:  # noqa: BLE001
-        pass
+    s = jsonio.read_json(settings_path(), None)
+    if not isinstance(s, dict):
+        return
+    if s.get('keep_mode') in ('always', 'idle', 'on_use'):
+        keep_mode = s['keep_mode']
+    if s.get('device') in ('auto', 'cuda', 'cpu'):
+        device_pref = s['device']
+    if s.get('engine') in eng.ENGINE_KINDS:
+        engine.kind = s['engine']
+        engine_explicit = True
+    if s.get('last_ov_kind') in eng.ENGINE_KINDS and eng.is_ov(s.get('last_ov_kind')):
+        last_ov_kind = s['last_ov_kind']
+    torch_fp16 = bool(s.get('torch_fp16', False))
+    auto_load = bool(s.get('auto_load', True))
+    lt = s.get('last_transport')
+    if lt in ('local', 'volc', 'ali', 'minimax'):
+        last_transport = lt
+    le = s.get('local_engine')
+    if isinstance(le, str) and le in ext.SPEC_BY_ID:
+        local_engine = le
 
 
 def save_settings() -> None:
-    existing = {}
-    try:
-        with open(settings_path(), encoding='utf-8') as f:
-            existing = json.load(f)
-    except Exception:  # noqa: BLE001
+    existing = jsonio.read_json(settings_path(), {})
+    if not isinstance(existing, dict):
         existing = {}
     existing['keep_mode'] = keep_mode
     existing['device'] = device_pref
@@ -559,8 +565,7 @@ def save_settings() -> None:
     existing['auto_load'] = auto_load
     existing['last_transport'] = last_transport
     existing['local_engine'] = local_engine
-    with open(settings_path(), 'w', encoding='utf-8') as f:
-        json.dump(existing, f)
+    jsonio.write_json_atomic(settings_path(), existing)
 
 
 
@@ -630,8 +635,7 @@ def model_state_path() -> str:
 
 
 def _write_model_state(mid: str) -> None:
-    with open(model_state_path(), 'w', encoding='utf-8') as f:
-        json.dump({'model_id': mid}, f)
+    jsonio.write_json_atomic(model_state_path(), {'model_id': mid})
 
 
 def list_llm_files() -> list:
@@ -703,16 +707,12 @@ def favorites_path() -> str:
 
 
 def load_favorites() -> dict:
-    try:
-        with open(favorites_path(), encoding='utf-8') as f:
-            return json.load(f)
-    except Exception:  # noqa: BLE001
-        return {}
+    data = jsonio.read_json(favorites_path(), {})
+    return data if isinstance(data, dict) else {}
 
 
 def save_favorites(favs: dict) -> None:
-    with open(favorites_path(), 'w', encoding='utf-8') as f:
-        json.dump(favs, f, ensure_ascii=False, indent=2)
+    jsonio.write_json_atomic(favorites_path(), favs, indent=2)
 
 
 def hidden_path() -> str:
@@ -727,19 +727,14 @@ def load_hidden() -> list:
     files stay put and the id can be restored later, which also keeps a
     clipboard of the shipped assets intact for upgrades.
     """
-    try:
-        with open(hidden_path(), encoding='utf-8') as f:
-            data = json.load(f)
-    except Exception:  # noqa: BLE001
-        return []
+    data = jsonio.read_json(hidden_path(), [])
     if not isinstance(data, list):
         return []
     return [x for x in data if isinstance(x, str) and x]
 
 
 def save_hidden(ids) -> None:
-    with open(hidden_path(), 'w', encoding='utf-8') as f:
-        json.dump(sorted({x for x in ids if isinstance(x, str) and x}), f, ensure_ascii=False, indent=2)
+    jsonio.write_json_atomic(hidden_path(), sorted({x for x in ids if isinstance(x, str) and x}), indent=2)
 
 
 def load_registry() -> list:
@@ -756,10 +751,8 @@ def load_registry() -> list:
             wav_path = os.path.join(base, vid, 'prompt.wav')
             if not (os.path.isfile(meta_path) and os.path.isfile(wav_path)):
                 continue
-            try:
-                with open(meta_path, encoding='utf-8') as f:
-                    meta = json.load(f)
-            except (OSError, json.JSONDecodeError):
+            meta = jsonio.read_json(meta_path, None)
+            if not isinstance(meta, dict):
                 continue
             meta['source'] = source
             meta['dir'] = os.path.join(base, vid)
@@ -827,8 +820,8 @@ def build_model(preferred_model: str = '') -> None:
     saved = ''
     if not preferred_model:
         try:
-            with open(model_state_path(), encoding='utf-8') as f:
-                saved = json.load(f).get('model_id') or ''
+            saved_state = jsonio.read_json(model_state_path(), {})
+            saved = (saved_state.get('model_id') or '') if isinstance(saved_state, dict) else ''
         except Exception:  # noqa: BLE001
             saved = ''
     target = preferred_model or saved or 'llm.rl.pt'
@@ -1368,11 +1361,8 @@ def _cosy_model_key(cur: str = '') -> str:
         if base in ('llm.pt', 'llm.rl.pt'):
             return base
     if not cur:
-        try:
-            with open(model_state_path(), encoding='utf-8') as f:
-                saved = str(json.load(f).get('model_id') or '')
-        except Exception:  # noqa: BLE001
-            saved = ''
+        saved_state = jsonio.read_json(model_state_path(), {})
+        saved = str((saved_state.get('model_id') or '') if isinstance(saved_state, dict) else '')
         if saved in ('llm.pt', 'llm.rl.pt'):
             return saved
         if saved.startswith('llm.trained-'):
@@ -1513,21 +1503,12 @@ def _engines_doc_path() -> str:
 
 
 def _read_engines_doc() -> dict:
-    try:
-        with open(_engines_doc_path(), encoding='utf-8') as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:  # noqa: BLE001
-        return {}
+    data = jsonio.read_json(_engines_doc_path(), {})
+    return data if isinstance(data, dict) else {}
 
 
 def _write_engines_doc(doc: dict) -> None:
-    path = _engines_doc_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(doc, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    jsonio.write_json_atomic(_engines_doc_path(), doc, indent=2)
 
 
 def _patch_engine_doc(doc: dict, eid: str, patch: dict) -> None:
@@ -3160,15 +3141,26 @@ async def tts_stream(request: Request, format: str = 'pcm'):
 @app.websocket('/api/ws')
 async def ws_stream(ws: WebSocket):
     ws_ip = ws.client.host if ws.client else '?'
-    # http middleware does not cover websocket handshakes: enforce key here
-    if service_cfg['auth_enabled'] and service_cfg['api_key']:
-        auth = ws.headers.get('authorization', '')
-        token = ws.query_params.get('token', '')
-        key = service_cfg['api_key']
-        if auth != 'Bearer {}'.format(key) and token != key:
-            await ws.close(code=4401)
-            return
-    await ws.accept()
+    # http middleware does not cover websocket handshakes: enforce the same
+    # host/origin/key boundary here, plus the desktop token via subprotocol
+    protocols = auth_guard.ws_subprotocols(ws.headers.get('sec-websocket-protocol', ''))
+    decision = auth_guard.ws_decision(
+        client_ip=ws_ip,
+        host=ws.headers.get('host', ''),
+        origin=ws.headers.get('origin', ''),
+        app_token_ok=auth_guard.ws_client_token_ok(protocols, CLIENT_TOKEN),
+        auth_enabled=service_cfg['auth_enabled'],
+        api_key_configured=bool(service_cfg['api_key']),
+        api_key_ok=auth_guard.request_key_ok(
+            ws.headers.get('authorization', ''),
+            ws.query_params.get('token', ''),
+            service_cfg['api_key'],
+        ),
+    )
+    if decision is not None:
+        await ws.close(code=decision[0])
+        return
+    await ws.accept(subprotocol=auth_guard.WS_SUBPROTOCOL if auth_guard.WS_SUBPROTOCOL in protocols else None)
     try:
         while True:
             req = json.loads(await ws.receive_text())
@@ -3762,8 +3754,7 @@ async def clone(wav: UploadFile = File(...), prompt_text: str = Form(...), name:
     }
     if origin_meta:
         meta['origin'] = origin_meta
-    with open(os.path.join(vdir, 'meta.json'), 'w', encoding='utf-8') as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+    jsonio.write_json_atomic(os.path.join(vdir, 'meta.json'), meta, indent=2)
     return meta
 
 
@@ -3786,8 +3777,9 @@ async def update_voice(vid: str, body: dict):
         if v['source'] != 'user':
             raise HTTPException(400, 'preset voices cannot be edited')
         meta_path = os.path.join(v['dir'], 'meta.json')
-        with open(meta_path, encoding='utf-8') as f:
-            meta = json.load(f)
+        meta = jsonio.read_json(meta_path, {})
+        if not isinstance(meta, dict):
+            meta = {}
         if 'name' in body:
             if not isinstance(body['name'], str):
                 raise HTTPException(400, 'invalid name')
@@ -3803,8 +3795,7 @@ async def update_voice(vid: str, body: dict):
             meta['prompt_text'] = body['prompt_text'].strip()[:2000]
         if 'bindings' in body:
             meta['bindings'] = _sanitize_bindings(body['bindings'])
-        with open(meta_path, 'w', encoding='utf-8') as f:
-            json.dump(meta, f, ensure_ascii=False, indent=2)
+        jsonio.write_json_atomic(meta_path, meta, indent=2)
         for k in ('name', 'tags', 'prompt_text'):
             if k in meta:
                 result[k] = meta[k]
@@ -3848,5 +3839,19 @@ if __name__ == '__main__':
     # 0.0.0.0 vs 127.0.0.1 — so this must happen here, with every name in the
     # module already defined (settings_path included).
     load_service_cfg()
+
+    # uvicorn logs the raw request line, so a ?token= key would land in stdout
+    # logs (and the app's rotated log files) in clear text.
+    class _RedactAccessQuery(logging.Filter):
+        def filter(self, record):
+            args = record.args
+            if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+                sanitized = list(args)
+                sanitized[2] = auth_guard.redact_query_string(sanitized[2])
+                record.args = tuple(sanitized)
+            return True
+
+    logging.getLogger('uvicorn.access').addFilter(_RedactAccessQuery())
+
     host = '0.0.0.0' if service_cfg.get('tts_enabled') else '127.0.0.1'
     uvicorn.run(app, host=host, port=PORT, log_level='info')
