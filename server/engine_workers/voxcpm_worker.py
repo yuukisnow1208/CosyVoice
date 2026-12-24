@@ -2,7 +2,9 @@
 
 Protocol:
   GET  /health   -> JSON status
-  POST /synth    -> raw PCM16 LE (X-Sample-Rate: 48000)
+  POST /synth    -> raw PCM16 LE (X-Sample-Rate: 48000); with {"stream": true}
+                    framed PCM16 LE: 4-byte BE length + payload per frame, a
+                    zero-length frame terminates the stream
   POST /shutdown -> exit
 """
 import argparse
@@ -21,6 +23,8 @@ STATE = {
     'error': '',
     'device': '',
     'lora_weights': '',
+    'load_denoiser': False,
+    'streaming': False,
     't0': time.time(),
 }
 MODEL = None
@@ -60,14 +64,17 @@ def _load(args):
                 raise RuntimeError('LoRA 权重目录不存在：' + lora_weights)
             if not os.path.isfile(os.path.join(lora_weights, 'lora_config.json')):
                 raise RuntimeError('LoRA 权重目录缺少 lora_config.json：' + lora_weights)
-        log('loading model:', models, 'device=', device or 'auto', 'lora=', lora_weights or 'none')
+        load_denoiser = bool(getattr(args, 'load_denoiser', False))
+        STATE['load_denoiser'] = load_denoiser
+        log('loading model:', models, 'device=', device or 'auto', 'lora=', lora_weights or 'none',
+            'denoiser=', load_denoiser)
         with SYNTH_LOCK:
             load_kw = {}
             if lora_weights:
                 load_kw['lora_weights_path'] = lora_weights
             tts = VoxCPM.from_pretrained(
                 models,
-                load_denoiser=False,
+                load_denoiser=load_denoiser,
                 optimize=False,
                 device=device,
                 local_files_only=True,
@@ -78,14 +85,18 @@ def _load(args):
             sr = int(getattr(tts.tts_model, 'sample_rate', 48000) or 48000)
         except Exception:  # noqa: BLE001
             sr = 48000
+        streaming_ok = callable(getattr(tts, 'generate_streaming', None))
         STATE.update({
             'state': 'ready',
             'sample_rate': sr,
             'device': str(getattr(tts.tts_model, 'device', '') or device or 'auto'),
             'lora_weights': lora_weights,
+            'load_denoiser': load_denoiser,
+            'streaming': streaming_ok,
             'error': '',
         })
-        log('ready in {:.1f}s sr={} device={}'.format(time.time() - STATE['t0'], sr, STATE['device']))
+        log('ready in {:.1f}s sr={} device={} streaming={} denoiser={}'.format(
+            time.time() - STATE['t0'], sr, STATE['device'], streaming_ok, load_denoiser))
     except Exception as e:  # noqa: BLE001
         STATE['state'] = 'error'
         STATE['error'] = str(e)[:500] or e.__class__.__name__
@@ -93,7 +104,7 @@ def _load(args):
         log('load failed:', repr(e))
 
 
-def _synth(payload):
+def _synth_kwargs(payload):
     if STATE['state'] != 'ready' or MODEL is None:
         raise RuntimeError(STATE.get('error') or 'engine is not ready')
     text = str(payload.get('text') or '').strip()
@@ -101,7 +112,7 @@ def _synth(payload):
         raise RuntimeError('text is empty')
     mode = str(payload.get('mode') or 'clone').strip().lower()
     if mode not in ('clone', 'design', 'ultimate', 'basic'):
-        mode = 'clone'
+        raise RuntimeError('VoxCPM2 不支持合成模式：{}'.format(mode))
     style = str(payload.get('style') or '').strip()
     if style.startswith('(') and style.endswith(')'):
         style = style[1:-1].strip()
@@ -150,6 +161,12 @@ def _synth(payload):
         kwargs['prompt_text'] = prompt_text
     elif mode == 'clone':
         kwargs['reference_wav_path'] = ref
+    meta = {'mode': mode, 'text': text, 'cfg': cfg_value, 'steps': steps}
+    return int(STATE.get('sample_rate') or 48000), meta, kwargs
+
+
+def _synth(payload):
+    sr, meta, kwargs = _synth_kwargs(payload)
     with SYNTH_LOCK:
         t0 = time.time()
         wav = MODEL.generate(**kwargs)
@@ -158,15 +175,48 @@ def _synth(payload):
         if arr.size and not np.isfinite(arr).all():
             arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
         pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
-        sr = int(STATE.get('sample_rate') or 48000)
         log('synth mode={} chars={} sr={} dur={:.2f}s cfg={} steps={} in {:.1f}s'.format(
-            mode, len(text), sr, len(arr) / float(sr), cfg_value, steps, time.time() - t0))
+            meta['mode'], len(meta['text']), sr, len(arr) / float(sr), meta['cfg'], meta['steps'], time.time() - t0))
         return sr, pcm
+
+
+def _stream_chunks(payload):
+    import numpy as np
+    sr, meta, kwargs = _synth_kwargs(payload)
+    gen_fn = getattr(MODEL, 'generate_streaming', None)
+    if not callable(gen_fn):
+        raise RuntimeError('当前 VoxCPM2 版本不支持流式合成')
+    stream_kwargs = dict(kwargs)
+    stream_kwargs['retry_badcase'] = False
+    with SYNTH_LOCK:
+        t0 = time.time()
+        gen = gen_fn(**stream_kwargs)
+        if gen is None:
+            raise RuntimeError('model returned no audio')
+        if not hasattr(gen, '__next__'):
+            gen = iter(gen)
+        total = 0
+        for item in gen:
+            arr = np.asarray(item, dtype='float32').reshape(-1)
+            if not arr.size:
+                continue
+            if not np.isfinite(arr).all():
+                arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+            pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
+            if not pcm:
+                continue
+            total += int(arr.size)
+            yield pcm
+        if total <= 0:
+            raise RuntimeError('model returned no audio')
+        log('stream mode={} chars={} sr={} dur={:.2f}s cfg={} steps={} in {:.1f}s'.format(
+            meta['mode'], len(meta['text']), sr, total / float(sr), meta['cfg'], meta['steps'], time.time() - t0))
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
-    server_version = 'CosyVoiceVoxCPMWorker/1.0'
+    server_version = 'CosyVoiceVoxCPMWorker/1.1'
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *args):  # noqa: A003
         sys.stdout.write('[voxcpm http] ' + (fmt % args) + '\n')
@@ -198,9 +248,37 @@ class Handler(BaseHTTPRequestHandler):
         if path != '/synth':
             self._json(404, {'error': 'not found'})
             return
+        headers_sent = False
         try:
             length = int(self.headers.get('Content-Length') or 0)
             payload = json.loads(self.rfile.read(length).decode('utf-8') or '{}')
+            if payload.get('stream'):
+                sr = int(STATE.get('sample_rate') or 48000)
+                gen = _stream_chunks(payload)
+                try:
+                    first = next(gen)
+                except StopIteration:
+                    first = None
+                if not first:
+                    raise RuntimeError('model returned no audio')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('X-Sample-Rate', str(sr))
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                headers_sent = True
+                self.wfile.write(len(first).to_bytes(4, 'big'))
+                self.wfile.write(first)
+                self.wfile.flush()
+                for pcm in gen:
+                    if not pcm:
+                        continue
+                    self.wfile.write(len(pcm).to_bytes(4, 'big'))
+                    self.wfile.write(pcm)
+                    self.wfile.flush()
+                self.wfile.write(b'\x00\x00\x00\x00')
+                self.wfile.flush()
+                return
             sr, pcm = _synth(payload)
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream')
@@ -210,10 +288,17 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(pcm)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
+            if headers_sent:
+                self.close_connection = True
+                try:
+                    self.wfile.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
             self._json(500, {'error': str(e)[:800] or e.__class__.__name__})
 
 
-def main():
+def _build_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, required=True)
     ap.add_argument('--src', required=True)
@@ -221,7 +306,12 @@ def main():
     ap.add_argument('--device', default='auto')
     ap.add_argument('--variant', default='')
     ap.add_argument('--lora-weights', default='')
-    args = ap.parse_args()
+    ap.add_argument('--load-denoiser', action='store_true', default=False)
+    return ap
+
+
+def main():
+    args = _build_parser().parse_args()
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
     server.daemon_threads = True
     threading.Thread(target=_load, args=(args,), daemon=True).start()

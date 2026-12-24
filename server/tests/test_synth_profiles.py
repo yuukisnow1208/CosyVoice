@@ -771,34 +771,30 @@ class Gsv5ReferenceFitTests(unittest.TestCase):
             w.writeframes(b'\x01\x00' * int(seconds * rate))
         return path
 
-    def test_slice_prompt_text_scales_and_keeps_words(self):
-        zh = '在声音的世界里，每一种音色都有自己的温度。' * 3
-        cut = self.app._slice_prompt_text(zh, 0.5)
-        self.assertGreater(len(cut), 10)
-        self.assertLessEqual(len(cut), len(zh) // 2 + 1)
-        en = 'Every voice tells a story and every story has its own warmth.'
-        cut_en = self.app._slice_prompt_text(en, 0.5)
-        self.assertLessEqual(len(cut_en), len(en) // 2 + 1)
-        self.assertFalse(cut_en.endswith(' '))
-        self.assertTrue(en.startswith(cut_en))
-        self.assertEqual(self.app._slice_prompt_text('样本', 1.0), '样本')
+    def test_proportional_prompt_text_slicing_is_removed(self):
+        self.assertFalse(hasattr(self.app, '_slice_prompt_text'))
 
-    def test_long_reference_is_trimmed_and_cached(self):
+    def test_over_limit_reference_is_rejected_without_slicing(self):
         wav = self._make_wav(12.0)
         text = '在声音的世界里，每一种音色都有自己的温度。' * 4
         spec = {'id': 'gsv5', 'name': 'GPT-SoVITS V5', 'prompt_min_seconds': 3,
                 'prompt_max_seconds': 10, 'prompt_auto_trim': True}
-        out, sliced, duration = self.app._fit_reference_for_engine(spec, wav, text)
-        self.assertNotEqual(out, wav)
-        self.assertAlmostEqual(duration, 12.0, places=1)
-        self.assertTrue(os.path.isfile(out))
-        info = torchaudio.info(out)
-        self.assertAlmostEqual(info.num_frames / float(info.sample_rate), 9.9, places=1)
-        self.assertLess(len(sliced), len(text))
-        again, sliced2, _ = self.app._fit_reference_for_engine(spec, wav, text)
-        self.assertEqual(again, out)
-        self.assertEqual(sliced2, sliced)
-        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, 'cache', 'prompt_refs', os.path.basename(out))))
+        with self.assertRaises(Exception) as ctx:
+            self.app._fit_reference_for_engine(spec, wav, text)
+        msg = str(ctx.exception)
+        self.assertIn('上限 10', msg)
+        self.assertIn('选择片段', msg)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, 'cache', 'prompt_refs')))
+
+    def test_reference_within_limit_keeps_original_audio_and_text(self):
+        wav = self._make_wav(8.0)
+        text = '在声音的世界里，每一种音色都有自己的温度。' * 2
+        spec = {'id': 'gsv5', 'name': 'GPT-SoVITS V5', 'prompt_min_seconds': 3,
+                'prompt_max_seconds': 10, 'prompt_auto_trim': True}
+        out, kept, duration = self.app._fit_reference_for_engine(spec, wav, text)
+        self.assertEqual(out, wav)
+        self.assertEqual(kept, text)
+        self.assertAlmostEqual(duration, 8.0, places=1)
 
     def test_short_reference_is_rejected_for_gsv5(self):
         wav = self._make_wav(2.0)
@@ -808,7 +804,7 @@ class Gsv5ReferenceFitTests(unittest.TestCase):
             self.app._fit_reference_for_engine(spec, wav, '样本')
         self.assertIn('下限 3', str(ctx.exception))
 
-    def test_build_gen_uses_trimmed_reference_and_text(self):
+    def test_build_gen_rejects_overlong_reference_instead_of_trimming(self):
         wav = self._make_wav(12.0)
         d = os.path.dirname(wav)
         voice = {
@@ -822,13 +818,30 @@ class Gsv5ReferenceFitTests(unittest.TestCase):
             seen.append(dict(payload))
             yield torch.zeros((1, 2), dtype=torch.float32), 48000
 
-        with mock.patch.object(self.app.ext, 'resolve_config', return_value={'variant': 'v5dev'}),                 mock.patch.object(self.app.ext, 'synth_stream', side_effect=fake_stream):
-            list(self.app._build_gen_external('你好', voice, {'engine': 'gsv5'}, 'gsv5'))
-        self.assertEqual(len(seen), 1)
-        payload = seen[0]
-        self.assertNotEqual(payload['ref_audio_path'], os.path.join(d, 'prompt.wav'))
-        self.assertTrue(payload['ref_audio_path'].startswith(os.path.join(self.tmp.name, 'cache')))
-        self.assertLess(len(payload['prompt_text']), len(voice['prompt_text']))
+        with mock.patch.object(self.app.ext, 'resolve_config', return_value={'variant': 'v5dev'}), \
+                mock.patch.object(self.app.ext, 'synth_stream', side_effect=fake_stream):
+            with self.assertRaises(Exception) as ctx:
+                list(self.app._build_gen_external('你好', voice, {'engine': 'gsv5'}, 'gsv5'))
+        self.assertIn('上限 10', str(ctx.exception))
+        self.assertEqual(seen, [])
+
+    def test_clone_rejects_overlong_reference_without_leaving_voice(self):
+        import wave
+        buf = io.BytesIO()
+        with wave.open(buf, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes(b'\x01\x00' * int(12.0 * 24000))
+        fake = SimpleNamespace(file=io.BytesIO(buf.getvalue()))
+        with self.assertRaises(Exception) as ctx:
+            asyncio.run(self.app.clone(
+                wav=fake, prompt_text='原参考文本', name='长样本', tags='',
+                origin='', engine='gsv5', prompt_lang='auto'))
+        self.assertIn('audio too long', str(ctx.exception))
+        vdir = os.path.join(self.tmp.name, 'voices')
+        leftovers = [x for x in os.listdir(vdir) if os.path.isdir(os.path.join(vdir, x))]
+        self.assertEqual(leftovers, [])
 
 
 class FixedSentenceSeedTests(_TempRefMixin, unittest.TestCase):

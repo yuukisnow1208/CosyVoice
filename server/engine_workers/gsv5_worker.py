@@ -26,15 +26,147 @@ STATE = {
     'gpt_weights': '',
     'sovits_weights': '',
     't0': time.time(),
+    'probe': {},
+    'fallbacks': [],
+    'last_fallbacks': [],
+    'active_options': {
+        'parallel_infer': False,
+        'use_cuda_graph': False,
+        'use_flash_attention': False,
+        'cache_dit': 'off',
+    },
 }
 TTS_OBJ = None
 SYNTH_LOCK = threading.Lock()
 _FIXED_SEED = None
 LANGS = ['auto', 'auto_yue', 'en', 'zh', 'ja', 'yue', 'ko', 'all_zh', 'all_ja', 'all_yue', 'all_ko']
+DEFAULT_OPTIONS = {
+    'parallel_infer': False,
+    'use_cuda_graph': False,
+    'use_flash_attention': False,
+    'cache_dit': 'off',
+}
 
 
 def log(*args):
     print('[gsv5]', *args, flush=True)
+
+
+def _as_bool(val, default=False):
+    if val is None:
+        return default
+    if isinstance(val, str):
+        return val.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(val)
+
+
+def _probe_capabilities(tts_cls=None):
+    """Inspect the worker environment; never touches GPU state."""
+    probe = {
+        'torch': '',
+        'cuda': False,
+        'cuda_version': '',
+        'flash_attn': False,
+        'flash_attn_version': '',
+        'cache_dit': False,
+        'cache_dit_backend': '',
+        'parallel_infer': False,
+        'use_cuda_graph': False,
+        'platform': sys.platform,
+    }
+    try:
+        import torch
+        probe['torch'] = str(getattr(torch, '__version__', '') or '')
+        probe['cuda'] = bool(torch.cuda.is_available())
+        probe['cuda_version'] = str(getattr(torch.version, 'cuda', '') or '')
+    except Exception as e:  # noqa: BLE001
+        probe['torch_error'] = str(e)[:120]
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec('flash_attn')
+        probe['flash_attn'] = spec is not None
+        if spec is not None:
+            try:
+                import flash_attn
+                probe['flash_attn_version'] = str(getattr(flash_attn, '__version__', '') or '')
+            except Exception as e:  # noqa: BLE001
+                probe['flash_attn_error'] = str(e)[:120]
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import importlib.util
+        for mod in ('cache_dit', 'cachedit'):
+            if importlib.util.find_spec(mod) is not None:
+                probe['cache_dit'] = True
+                probe['cache_dit_backend'] = mod
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    if not probe['cache_dit'] and tts_cls is not None:
+        # Some GPT-SoVITS drops integrate Cache-DiT in-tree without a wheel.
+        try:
+            import inspect
+            src_file = inspect.getsourcefile(tts_cls) or ''
+            if src_file and os.path.isfile(src_file):
+                with open(src_file, encoding='utf-8', errors='replace') as fh:
+                    if 'cache_dit' in fh.read():
+                        probe['cache_dit'] = True
+                        probe['cache_dit_backend'] = 'gpt_sovits'
+        except Exception:  # noqa: BLE001
+            pass
+    probe['parallel_infer'] = bool(probe['cuda'])
+    probe['use_cuda_graph'] = bool(probe['cuda'])
+    return probe
+
+
+def _requested_options(payload):
+    raw_cache = payload.get('cache_dit')
+    cache_dit = 'off' if raw_cache in (None, '') else str(raw_cache).strip().lower()
+    if cache_dit not in ('off', 'fast', 'slow'):
+        raise RuntimeError('GPT-SoVITS V5 不支持 cache_dit：{}'.format(raw_cache))
+    return {
+        'parallel_infer': _as_bool(payload.get('parallel_infer'), False),
+        'use_cuda_graph': _as_bool(payload.get('use_cuda_graph'), False),
+        'use_flash_attention': _as_bool(payload.get('use_flash_attention'), False),
+        'cache_dit': cache_dit,
+    }
+
+
+def _downgrade_options(options, probe):
+    """Return (effective, reasons) for options unsupported by this env."""
+    eff = dict(options)
+    reasons = []
+    if eff['parallel_infer'] and not probe.get('parallel_infer', True):
+        eff['parallel_infer'] = False
+        reasons.append('parallel_infer 需要 CUDA，已回退为关闭')
+    if eff['use_cuda_graph'] and not probe.get('use_cuda_graph', True):
+        eff['use_cuda_graph'] = False
+        reasons.append('use_cuda_graph 需要 CUDA，已回退为关闭')
+    if eff['use_flash_attention'] and not probe.get('flash_attn', False):
+        eff['use_flash_attention'] = False
+        reasons.append('flash-attn 不可用，use_flash_attention 已回退为关闭')
+    if eff['cache_dit'] != 'off' and not probe.get('cache_dit', False):
+        eff['cache_dit'] = 'off'
+        reasons.append('Cache-DiT 不可用，cache_dit 已回退为 off')
+    return eff, reasons
+
+
+def _record_fallbacks(reasons):
+    items = [str(x).strip() for x in (reasons or []) if str(x or '').strip()]
+    if not items:
+        return
+    hist = STATE.setdefault('fallbacks', [])
+    for reason in items:
+        log('fallback:', reason)
+        if reason not in hist:
+            hist.append(reason)
+    del hist[:-20]
+
+
+def _safe_inputs(inputs):
+    safe = dict(inputs)
+    safe.update(DEFAULT_OPTIONS)
+    return safe
 
 
 def _load(args):
@@ -69,6 +201,11 @@ def _load(args):
         is_half = device != 'cpu'
 
         from GPT_SoVITS.TTS_infer_pack.TTS import TTS
+
+        probe = _probe_capabilities(TTS)
+        STATE['probe'] = probe
+        log('probe:', 'torch=', probe.get('torch'), 'cuda=', probe.get('cuda'),
+            'flash_attn=', probe.get('flash_attn'), 'cache_dit=', probe.get('cache_dit'))
 
         gpt_weights = os.path.abspath(args.gpt_weights) if getattr(args, 'gpt_weights', '') else ''
         sovits_weights = os.path.abspath(args.sovits_weights) if getattr(args, 'sovits_weights', '') else ''
@@ -106,6 +243,8 @@ def _load(args):
         })
         log('ready in {:.1f}s sr={}'.format(time.time() - STATE['t0'], sr))
     except Exception as e:  # noqa: BLE001
+        if not STATE.get('probe'):
+            STATE['probe'] = _probe_capabilities()
         STATE['state'] = 'error'
         STATE['error'] = str(e)[:400] or e.__class__.__name__
         traceback.print_exc()
@@ -144,9 +283,9 @@ def _prepare(payload):
     text_lang = str(payload.get('text_lang') or 'auto').lower()
     prompt_lang = str(payload.get('prompt_lang') or 'auto').lower()
     if text_lang not in LANGS:
-        text_lang = 'auto'
+        raise RuntimeError('GPT-SoVITS V5 不支持语种：{}'.format(text_lang))
     if prompt_lang not in LANGS:
-        prompt_lang = 'auto'
+        raise RuntimeError('GPT-SoVITS V5 不支持参考语种：{}'.format(prompt_lang))
     try:
         speed = float(payload.get('speed_factor', payload.get('speed', 1.0)))
     except (TypeError, ValueError):
@@ -175,8 +314,15 @@ def _prepare(payload):
         return max(lo, min(hi, v))
     split = str(payload.get('text_split_method') or 'cut1')
     if split not in ('cut0', 'cut1', 'cut2', 'cut3', 'cut4', 'cut5'):
-        split = 'cut1'
+        raise RuntimeError('GPT-SoVITS V5 不支持切分策略：{}'.format(split))
     fragment_interval = _f('fragment_interval', 0.0, 0.0, 1.0)
+    requested = _requested_options(payload)
+    probe = STATE.get('probe')
+    if not isinstance(probe, dict) or not probe:
+        probe = _probe_capabilities()
+        STATE['probe'] = probe
+    effective, fallback_reasons = _downgrade_options(requested, probe)
+    STATE['active_options'] = dict(effective)
     aux_refs = payload.get('aux_ref_audio_paths')
     if isinstance(aux_refs, str):
         aux_refs = [aux_refs]
@@ -198,13 +344,13 @@ def _prepare(payload):
         'speed_factor': speed,
         'fragment_interval': fragment_interval,
         'seed': seed,
-        'parallel_infer': False,
-        'use_cuda_graph': False,
-        'use_flash_attention': False,
+        'parallel_infer': effective['parallel_infer'],
+        'use_cuda_graph': effective['use_cuda_graph'],
+        'use_flash_attention': effective['use_flash_attention'],
         'repetition_penalty': _f('repetition_penalty', 1.35, 0.5, 3.0),
         'sample_steps': steps,
         'cfg_rate': cfg_rate,
-        'cache_dit': 'off',
+        'cache_dit': effective['cache_dit'],
         'super_sampling': False,
         'streaming_mode': False,
         'return_fragment': False,
@@ -213,6 +359,10 @@ def _prepare(payload):
         'text': text, 'text_lang': text_lang, 'prompt_lang': prompt_lang,
         'seed': seed,
         'fixed_sentence_seed': bool(payload.get('fixed_sentence_seed', True)),
+        'fallbacks': list(fallback_reasons),
+        'requested_options': requested,
+        'active_options': effective,
+        'experimental': effective != DEFAULT_OPTIONS,
     }
     return inputs, meta
 
@@ -280,70 +430,108 @@ def _clear_fixed_seed():
     _FIXED_SEED = None
 
 
+def _collect_run(inputs, meta):
+    import numpy as np
+    chunks = []
+    sr = int(STATE.get('sample_rate') or 48000)
+    _install_fixed_seed_hook()
+    _set_fixed_seed(meta)
+    try:
+        for item in TTS_OBJ.run(inputs):
+            if not item:
+                continue
+            item_sr, chunk = item
+            sr = int(item_sr or sr)
+            arr = np.asarray(chunk)
+            if arr.dtype != np.int16:
+                arr = (np.clip(arr.astype('float32'), -1.0, 1.0) * 32767.0).astype(np.int16)
+            arr = np.ascontiguousarray(arr).reshape(-1)
+            if arr.size:
+                chunks.append(arr)
+    finally:
+        _clear_fixed_seed()
+    if not chunks:
+        raise RuntimeError('model returned no audio')
+    return sr, (chunks[0] if len(chunks) == 1 else np.concatenate(chunks))
+
+
 def _synth(payload):
     inputs, meta = _prepare(payload)
     text_lang = meta['text_lang']
     prompt_lang = meta['prompt_lang']
     text = meta['text']
+    _record_fallbacks(meta.get('fallbacks'))
+    STATE['last_fallbacks'] = list(meta.get('fallbacks') or [])
     with SYNTH_LOCK:
         t0 = time.time()
-        import numpy as np
-        chunks = []
-        sr = int(STATE.get('sample_rate') or 48000)
-        _install_fixed_seed_hook()
-        _set_fixed_seed(meta)
         try:
-            for item in TTS_OBJ.run(inputs):
-                if not item:
-                    continue
-                item_sr, chunk = item
-                sr = int(item_sr or sr)
-                arr = np.asarray(chunk)
-                if arr.dtype != np.int16:
-                    arr = (np.clip(arr.astype('float32'), -1.0, 1.0) * 32767.0).astype(np.int16)
-                arr = np.ascontiguousarray(arr).reshape(-1)
-                if arr.size:
-                    chunks.append(arr)
-        finally:
-            _clear_fixed_seed()
-        if not chunks:
-            raise RuntimeError('model returned no audio')
-        out = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+            sr, out = _collect_run(inputs, meta)
+        except Exception as e:  # noqa: BLE001
+            if not meta.get('experimental'):
+                raise
+            reason = '实验性性能选项执行失败，已回退默认安全选项：{}'.format(
+                str(e)[:180] or e.__class__.__name__)
+            meta.setdefault('fallbacks', []).append(reason)
+            _record_fallbacks([reason])
+            STATE['last_fallbacks'] = list(meta['fallbacks'])
+            STATE['active_options'] = dict(DEFAULT_OPTIONS)
+            sr, out = _collect_run(_safe_inputs(inputs), meta)
         log('synth lang={} prompt_lang={} chars={} sr={} dur={:.2f}s in {:.1f}s'.format(
             text_lang, prompt_lang, len(text), sr, out.size / float(sr), time.time() - t0))
         return sr, out.tobytes()
 
 
+def _stream_once(inputs, meta, t0):
+    import numpy as np
+    sr = int(STATE.get('sample_rate') or 48000)
+    total = 0
+    _install_fixed_seed_hook()
+    _set_fixed_seed(meta)
+    try:
+        for item in TTS_OBJ.run(inputs):
+            if not item:
+                continue
+            item_sr, chunk = item
+            sr = int(item_sr or sr)
+            arr = np.asarray(chunk)
+            if arr.dtype != np.int16:
+                arr = (np.clip(arr.astype('float32'), -1.0, 1.0) * 32767.0).astype(np.int16)
+            arr = np.ascontiguousarray(arr).reshape(-1)
+            if not arr.size:
+                continue
+            total += int(arr.size)
+            yield arr.tobytes()
+        if total <= 0:
+            raise RuntimeError('model returned no audio')
+        log('stream lang={} prompt_lang={} chars={} sr={} dur={:.2f}s in {:.1f}s'.format(
+            meta['text_lang'], meta['prompt_lang'], len(meta['text']), sr,
+            total / float(sr), time.time() - t0))
+    finally:
+        _clear_fixed_seed()
+
+
 def _stream_chunks(inputs, meta):
     """Yield raw PCM16 fragment bytes as GPT-SoVITS finishes each fragment."""
-    import numpy as np
+    _record_fallbacks(meta.get('fallbacks'))
+    STATE['last_fallbacks'] = list(meta.get('fallbacks') or [])
     with SYNTH_LOCK:
         t0 = time.time()
-        sr = int(STATE.get('sample_rate') or 48000)
-        total = 0
-        _install_fixed_seed_hook()
-        _set_fixed_seed(meta)
+        yielded = False
         try:
-            for item in TTS_OBJ.run(inputs):
-                if not item:
-                    continue
-                item_sr, chunk = item
-                sr = int(item_sr or sr)
-                arr = np.asarray(chunk)
-                if arr.dtype != np.int16:
-                    arr = (np.clip(arr.astype('float32'), -1.0, 1.0) * 32767.0).astype(np.int16)
-                arr = np.ascontiguousarray(arr).reshape(-1)
-                if not arr.size:
-                    continue
-                total += int(arr.size)
-                yield arr.tobytes()
-            if total <= 0:
-                raise RuntimeError('model returned no audio')
-            log('stream lang={} prompt_lang={} chars={} sr={} dur={:.2f}s in {:.1f}s'.format(
-                meta['text_lang'], meta['prompt_lang'], len(meta['text']), sr,
-                total / float(sr), time.time() - t0))
-        finally:
-            _clear_fixed_seed()
+            for pcm in _stream_once(inputs, meta, t0):
+                yielded = True
+                yield pcm
+        except Exception as e:  # noqa: BLE001
+            if yielded or not meta.get('experimental'):
+                raise
+            reason = '实验性性能选项执行失败，已回退默认安全选项：{}'.format(
+                str(e)[:180] or e.__class__.__name__)
+            meta.setdefault('fallbacks', []).append(reason)
+            _record_fallbacks([reason])
+            STATE['last_fallbacks'] = list(meta['fallbacks'])
+            STATE['active_options'] = dict(DEFAULT_OPTIONS)
+            for pcm in _stream_once(_safe_inputs(inputs), meta, t0):
+                yield pcm
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -403,6 +591,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/octet-stream')
                 self.send_header('X-Sample-Rate', str(sr))
+                fallbacks = [str(x) for x in (meta.get('fallbacks') or []) if str(x).strip()]
+                if fallbacks:
+                    self.send_header('X-Fallbacks', json.dumps(fallbacks, ensure_ascii=True))
                 self.send_header('Connection', 'close')
                 self.end_headers()
                 headers_sent = True
@@ -422,6 +613,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream')
             self.send_header('X-Sample-Rate', str(sr))
+            fallbacks = [str(x) for x in (STATE.get('last_fallbacks') or []) if str(x).strip()]
+            if fallbacks:
+                self.send_header('X-Fallbacks', json.dumps(fallbacks, ensure_ascii=True))
             self.send_header('Content-Length', str(len(pcm)))
             self.end_headers()
             self.wfile.write(pcm)

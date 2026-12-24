@@ -77,6 +77,9 @@ def _to_spec(p: dict) -> dict:
         'prompt_max_seconds': int(p.get('prompt_max_seconds') or (30 if p.get('builtin') else 15)),
         'prompt_auto_trim': bool(p.get('prompt_auto_trim')),
         'capabilities': p.get('capabilities', {}),
+        'experimental': p.get('experimental', []),
+        'dialects': p.get('dialects', []),
+        'verification': p.get('verification', {}),
         'param_schema': p.get('param_schema', []),
         'summary_fields': p.get('summary_fields', []),
         'requirements': p.get('requirements', {}),
@@ -109,6 +112,100 @@ def engines_root() -> str:
 def _overrides() -> dict:
     data = jsonio.read_json(os.path.join(user_dir(), 'engines.json'), {})
     return data if isinstance(data, dict) else {}
+
+
+# --- static worker launch options ---------------------------------------------
+# Options in this table are baked into the worker process at spawn time. They
+# are persisted in data/engines.json and applied by restarting the worker.
+WORKER_OPTION_SPECS = {
+    'voxcpm': {
+        'load_denoiser': {'type': 'bool', 'default': False},
+    },
+    'index25': {
+        'inference_mode': {'type': 'enum', 'values': ('default', 'vllm'), 'default': 'default'},
+    },
+}
+_worker_options: dict = {}
+_worker_options_guard = threading.RLock()
+
+
+def _coerce_option(key: str, spec: dict, value):
+    kind = spec.get('type')
+    if kind == 'bool':
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ('1', 'true', 'yes', 'on'):
+                return True
+            if low in ('0', 'false', 'no', 'off'):
+                return False
+            raise ValueError('invalid boolean option {}={}'.format(key, value))
+        return bool(value)
+    if kind == 'enum':
+        val = str(value if value is not None else '').strip().lower()
+        if val not in (spec.get('values') or ()):
+            raise ValueError('invalid option {}={} (allowed: {})'.format(
+                key, value, ', '.join(spec.get('values') or ())))
+        return val
+    return value
+
+
+def get_worker_options(eid: str) -> dict:
+    """Effective static launch options for an engine (defaults + overrides)."""
+    specs = WORKER_OPTION_SPECS.get(eid) or {}
+    ov = _overrides().get(eid)
+    ov = ov if isinstance(ov, dict) else {}
+    with _worker_options_guard:
+        mem = dict(_worker_options.get(eid) or {})
+    out = {}
+    for key, spec in specs.items():
+        raw = mem[key] if key in mem else ov.get(key, spec.get('default'))
+        try:
+            out[key] = _coerce_option(key, spec, raw)
+        except ValueError:
+            out[key] = spec.get('default')
+    return out
+
+
+def set_worker_option(eid: str, key: str, value, persist: bool = True):
+    """Validate and persist one static launch option; effective after restart."""
+    if eid not in SPEC_BY_ID or SPEC_BY_ID[eid].get('builtin'):
+        raise ValueError('not an external engine: {}'.format(eid))
+    specs = WORKER_OPTION_SPECS.get(eid) or {}
+    if key not in specs:
+        raise ValueError('{} does not support option {}'.format(eid, key))
+    val = _coerce_option(key, specs[key], value)
+    if persist:
+        data = _overrides()
+        entry = data.get(eid)
+        entry = dict(entry) if isinstance(entry, dict) else {}
+        entry[key] = val
+        data[eid] = entry
+        jsonio.write_json_atomic(os.path.join(user_dir(), 'engines.json'), data, indent=2)
+    with _worker_options_guard:
+        _worker_options.setdefault(eid, {})[key] = val
+    return val
+
+
+def restart_worker(eid: str, load_timeout: float = None) -> dict:
+    """Stop and re-spawn a worker so changed launch options take effect."""
+    if eid not in SPEC_BY_ID or SPEC_BY_ID[eid].get('builtin'):
+        raise ValueError('not an external engine: {}'.format(eid))
+    w = _worker(eid)
+    with w['lock']:
+        was_running = _alive(w)
+        t0 = time.time()
+        _terminate(w)
+        if was_running:
+            _spawn(eid, resolve_config(eid),
+                   load_timeout if load_timeout is not None else _default_load_timeout())
+    return {'restarted': was_running, 'restart_secs': round(time.time() - t0, 2)}
+
+
+def _default_load_timeout() -> float:
+    try:
+        return float(os.environ.get('COSYVOICE_ENGINE_LOAD_TIMEOUT', '600'))
+    except ValueError:
+        return 600.0
 
 
 def _env_path(eid: str, key: str) -> str:
@@ -243,11 +340,13 @@ def resolve_config(eid: str) -> dict:
     }
     if eid == 'index25':
         cfg['qwen_emo'] = ov.get('qwen_emo', 'auto')
+        cfg['inference_mode'] = get_worker_options(eid).get('inference_mode', 'default')
     elif eid == 'gsv5':
         cfg['gpt_weights'] = str(ov.get('gpt_weights') or '').strip()
         cfg['sovits_weights'] = str(ov.get('sovits_weights') or '').strip()
     elif eid == 'voxcpm':
         cfg['lora_weights'] = str(ov.get('lora_weights') or '').strip()
+        cfg['load_denoiser'] = bool(get_worker_options(eid).get('load_denoiser', False))
     return cfg
 
 
@@ -313,9 +412,118 @@ def _worker(eid: str) -> dict:
             w = {
                 'proc': None, 'port': 0, 'state': 'stopped', 'error': '',
                 't0': 0.0, 'log': '', 'health': {}, 'lock': threading.RLock(),
+                'probe': {}, 'fallbacks': [], 'last_fallbacks': [],
+                'active_options': {},
             }
             _workers[eid] = w
         return w
+
+
+def _worker_log_path(eid: str) -> str:
+    return os.path.join(user_dir(), 'logs', '{}-worker.log'.format(eid))
+
+
+def worker_log_path(eid: str) -> str:
+    return _worker_log_path(eid)
+
+
+def _remember_fallbacks(w: dict, reasons) -> None:
+    items = [str(x).strip() for x in (reasons or []) if str(x or '').strip()]
+    if not items:
+        return
+    hist = w.setdefault('fallbacks', [])
+    for reason in items:
+        if reason not in hist:
+            hist.append(reason)
+    del hist[:-50]
+
+
+def _merge_health(w: dict, health: dict) -> None:
+    if not isinstance(health, dict) or not health:
+        return
+    w['health'] = health
+    if isinstance(health.get('probe'), dict):
+        w['probe'] = dict(health.get('probe'))
+    if isinstance(health.get('active_options'), dict):
+        w['active_options'] = dict(health.get('active_options'))
+    if isinstance(health.get('fallbacks'), list):
+        _remember_fallbacks(w, health.get('fallbacks'))
+    if isinstance(health.get('last_fallbacks'), list):
+        w['last_fallbacks'] = [str(x) for x in health.get('last_fallbacks') if str(x).strip()]
+
+
+def _header_fallbacks(headers) -> list:
+    raw = ''
+    try:
+        raw = headers.get('X-Fallbacks') or ''
+    except Exception:  # noqa: BLE001
+        raw = ''
+    if not raw:
+        return []
+    try:
+        val = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return [str(raw)]
+    if isinstance(val, list):
+        return [str(x) for x in val if str(x or '').strip()]
+    if isinstance(val, str) and val.strip():
+        return [val]
+    return []
+
+
+def worker_last_fallbacks(eid: str) -> list:
+    if eid not in SPEC_BY_ID or SPEC_BY_ID[eid].get('builtin'):
+        return []
+    w = _worker(eid)
+    out = list(w.get('last_fallbacks') or [])
+    if not out:
+        h = worker_health(eid)
+        if isinstance(h.get('last_fallbacks'), list):
+            out = [str(x) for x in h.get('last_fallbacks') if str(x).strip()]
+    return out
+
+
+def worker_diag(eid: str) -> dict:
+    """Health probe / fallbacks / active options for diagnostics."""
+    if eid not in SPEC_BY_ID:
+        raise KeyError(eid)
+    spec = SPEC_BY_ID[eid]
+    if spec.get('builtin'):
+        return {
+            'id': eid, 'name': spec['name'], 'builtin': True,
+            'state': 'builtin', 'probe': {}, 'fallbacks': [],
+            'active_options': {}, 'requested_options': {}, 'log': '',
+        }
+    w = _worker(eid)
+    h = worker_health(eid)
+    if h:
+        _merge_health(w, h)
+    if h:
+        raw = h.get('state')
+        state = 'loading' if raw == 'loading' else ('ready' if raw == 'ready' else 'error')
+    else:
+        state = 'ready' if _alive(w) else (w.get('state') or 'stopped')
+    cfg = resolve_config(eid)
+    fallbacks = list(h.get('fallbacks') if isinstance(h.get('fallbacks'), list) else [])
+    merged = list(w.get('fallbacks') or [])
+    for reason in fallbacks:
+        if reason not in merged:
+            merged.append(reason)
+    return {
+        'id': eid,
+        'name': spec['name'],
+        'builtin': False,
+        'state': state,
+        'probe': dict(h.get('probe') or w.get('probe') or {}),
+        'fallbacks': merged,
+        'last_fallbacks': list(w.get('last_fallbacks') or h.get('last_fallbacks') or []),
+        'active_options': dict(h.get('active_options') or w.get('active_options') or {}),
+        'requested_options': get_worker_options(eid),
+        'vllm': dict(h.get('vllm') or {}),
+        'load_denoiser': bool(cfg.get('load_denoiser')),
+        'inference_mode': cfg.get('inference_mode') or 'default',
+        'log': w.get('log') or _worker_log_path(eid),
+    }
 
 
 def _free_port() -> int:
@@ -370,7 +578,7 @@ def _wait_ready(w: dict, proc, timeout: float) -> dict:
         h = _health(w['port'])
         if h:
             last = h
-            w['health'] = h
+            _merge_health(w, h)
             state = h.get('state')
             if state == 'ready':
                 w['state'] = 'ready'
@@ -411,6 +619,7 @@ def _spawn(eid: str, cfg: dict, load_timeout: float) -> dict:
         args += ['--variant', cfg['variant']]
     if eid == 'index25':
         args += ['--qwen-emo', str(cfg.get('qwen_emo', 'auto'))]
+        args += ['--inference-mode', str(cfg.get('inference_mode') or 'default')]
     elif eid == 'gsv5':
         if cfg.get('gpt_weights'):
             args += ['--gpt-weights', str(cfg['gpt_weights'])]
@@ -419,6 +628,8 @@ def _spawn(eid: str, cfg: dict, load_timeout: float) -> dict:
     elif eid == 'voxcpm':
         if cfg.get('lora_weights'):
             args += ['--lora-weights', str(cfg['lora_weights'])]
+        if cfg.get('load_denoiser'):
+            args += ['--load-denoiser']
     env = os.environ.copy()
     env.pop('PYTHONHOME', None)
     env.pop('PYTHONPATH', None)
@@ -439,6 +650,7 @@ def _spawn(eid: str, cfg: dict, load_timeout: float) -> dict:
     os.makedirs(log_path, exist_ok=True)
     log_file = os.path.join(log_path, '{}-worker.log'.format(eid))
     w['log'] = log_file
+    w['last_fallbacks'] = []
     creation = 0x08000000 if os.name == 'nt' else 0  # CREATE_NO_WINDOW
     log_fh = open(log_file, 'ab')
     try:
@@ -518,10 +730,7 @@ def ensure_worker(eid: str, load_timeout: float = None) -> dict:
         raise EngineUnavailable('{} 文件不完整，缺少：{}'.format(
             SPEC_BY_ID[eid]['name'], '、'.join(chk['missing'][:6])))
     if load_timeout is None:
-        try:
-            load_timeout = float(os.environ.get('COSYVOICE_ENGINE_LOAD_TIMEOUT', '600'))
-        except ValueError:
-            load_timeout = 600.0
+        load_timeout = _default_load_timeout()
     w = _worker(eid)
     with w['lock']:
         if _alive(w):
@@ -529,7 +738,7 @@ def ensure_worker(eid: str, load_timeout: float = None) -> dict:
             state = h.get('state') if h else ''
             if state == 'ready':
                 w['state'] = 'ready'
-                w['health'] = h
+                _merge_health(w, h)
                 return w
             if state == 'loading':
                 w['state'] = 'loading'
@@ -565,11 +774,16 @@ def synth_sentence(eid: str, payload: dict, timeout: float = 600.0):
     if eid not in SPEC_BY_ID:
         raise EngineUnavailable('unknown engine: {}'.format(eid))
     w = ensure_worker(eid)
+    w['last_fallbacks'] = []
     url = 'http://127.0.0.1:{}/synth'.format(w['port'])
     body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            reasons = _header_fallbacks(resp.headers)
+            if reasons:
+                w['last_fallbacks'] = reasons
+                _remember_fallbacks(w, reasons)
             raw = resp.read()
             sr = int(resp.headers.get('X-Sample-Rate') or w['health'].get('sample_rate') or
                      SPEC_BY_ID[eid]['sample_rate'])
@@ -602,6 +816,7 @@ def synth_stream(eid: str, payload: dict, timeout: float = 600.0):
     if eid not in SPEC_BY_ID:
         raise EngineUnavailable('unknown engine: {}'.format(eid))
     w = ensure_worker(eid)
+    w['last_fallbacks'] = []
     short = SPEC_BY_ID[eid]['short']
     url = 'http://127.0.0.1:{}/synth'.format(w['port'])
     body = json.dumps(dict(payload, stream=True), ensure_ascii=False).encode('utf-8')
@@ -620,6 +835,10 @@ def synth_stream(eid: str, payload: dict, timeout: float = 600.0):
     try:
         sr = int(resp.headers.get('X-Sample-Rate') or w['health'].get('sample_rate') or
                  SPEC_BY_ID[eid]['sample_rate'])
+        reasons = _header_fallbacks(resp.headers)
+        if reasons:
+            w['last_fallbacks'] = reasons
+            _remember_fallbacks(w, reasons)
         import numpy as np
         import torch
         try:
@@ -672,6 +891,7 @@ def status(eid: str) -> dict:
     if _alive(w):
         h = _health(w['port'])
         if h:
+            _merge_health(w, h)
             health = h
             state = h.get('state')
             live_state = 'loading' if state == 'loading' else ('ready' if state == 'ready' else 'error')
@@ -686,6 +906,10 @@ def status(eid: str) -> dict:
         state = 'needs_env' if chk['needs_env'] else 'missing'
     else:
         state = live_state
+    fallbacks = list(w.get('fallbacks') or [])
+    for reason in (health.get('fallbacks') if isinstance(health.get('fallbacks'), list) else []):
+        if reason not in fallbacks:
+            fallbacks.append(reason)
     base.update({
         'installed': chk['installed'], 'needs_env': chk['needs_env'],
         'missing': chk['missing'], 'warnings': chk['warnings'],
@@ -693,6 +917,14 @@ def status(eid: str) -> dict:
         'variant': cfg.get('variant') or '',
         'device': cfg.get('device') or 'auto',
         'qwen_emo': health.get('qwen_emo'),
+        'load_denoiser': bool(cfg.get('load_denoiser')),
+        'inference_mode': cfg.get('inference_mode') or 'default',
+        'vllm': dict(health.get('vllm') or {}),
+        'options': get_worker_options(eid),
+        'probe': dict(health.get('probe') or w.get('probe') or {}),
+        'fallbacks': fallbacks,
+        'last_fallbacks': list(w.get('last_fallbacks') or health.get('last_fallbacks') or []),
+        'active_options': dict(health.get('active_options') or w.get('active_options') or {}),
         'weights': {
             'gpt': cfg.get('gpt_weights') or '',
             'sovits': cfg.get('sovits_weights') or '',
@@ -705,10 +937,145 @@ def status(eid: str) -> dict:
         },
         'paths': {
             'dir': cfg['base'], 'src': cfg['src'], 'models': cfg['models'],
-            'python': cfg['python'], 'venv': cfg['venv'], 'log': w.get('log') or '',
+            'python': cfg['python'], 'venv': cfg['venv'],
+            'log': w.get('log') or _worker_log_path(eid),
         },
     })
     return base
+
+
+def evaluate_vllm_compat(installed: bool, version: str = '', torch_version: str = '',
+                         cuda_available: bool = False, import_error: str = '') -> dict:
+    """Pure compatibility verdict for IndexTTS vLLM mode."""
+    info = {
+        'installed': bool(installed),
+        'version': str(version or ''),
+        'compatible': False,
+        'available': False,
+        'reason': '',
+    }
+    if import_error:
+        info['reason'] = 'vLLM 导入失败：{}'.format(import_error)
+        return info
+    if not installed:
+        info['reason'] = 'vLLM 未安装'
+        return info
+    if not cuda_available:
+        info['reason'] = 'vLLM 需要可用的 CUDA 设备'
+        return info
+    major = None
+    try:
+        major = int(str(torch_version or '').split('.')[0])
+    except (TypeError, ValueError):
+        major = None
+    if major is not None and major < 2:
+        info['reason'] = 'vLLM 与当前 PyTorch 版本不兼容：torch {}'.format(torch_version)
+        return info
+    info['compatible'] = True
+    info['available'] = True
+    return info
+
+
+_VLLM_PROBE_SCRIPT = r'''
+import importlib.util
+import json
+
+out = {
+    "installed": False,
+    "version": "",
+    "torch_version": "",
+    "cuda_available": False,
+    "import_error": "",
+}
+try:
+    import torch
+    out["torch_version"] = str(getattr(torch, "__version__", "") or "")
+    out["cuda_available"] = bool(torch.cuda.is_available())
+except Exception as exc:
+    out["import_error"] = "torch: %s" % exc
+try:
+    if importlib.util.find_spec("vllm") is not None:
+        out["installed"] = True
+        try:
+            import vllm
+            out["version"] = str(getattr(vllm, "__version__", "") or "")
+        except Exception as exc:
+            out["import_error"] = "vllm: %s" % exc
+except Exception as exc:
+    out["import_error"] = "vllm: %s" % exc
+print("__VLLM_PROBE__" + json.dumps(out, ensure_ascii=False))
+'''
+
+_vllm_probe_cache: dict = {}
+_vllm_probe_guard = threading.RLock()
+VLLM_PROBE_TTL = 300.0
+
+
+def probe_index25_vllm(python_path: str, timeout: float = 25.0) -> dict:
+    """Run a tiny subprocess probe inside the index25 worker Python env."""
+    py = str(python_path or '')
+    if not py or not os.path.isfile(py):
+        return evaluate_vllm_compat(False, import_error='index25 Python 环境不存在')
+    now = time.time()
+    with _vllm_probe_guard:
+        cached = _vllm_probe_cache.get(py)
+        if cached and now - cached[0] < VLLM_PROBE_TTL:
+            return dict(cached[1])
+    env = os.environ.copy()
+    env.pop('PYTHONHOME', None)
+    env.pop('PYTHONPATH', None)
+    env['PYTHONNOUSERSITE'] = '1'
+    env['PYTHONUTF8'] = '1'
+    env['PYTHONIOENCODING'] = 'utf-8:replace'
+    raw = {}
+    error = ''
+    try:
+        proc = subprocess.run(
+            [py, '-c', _VLLM_PROBE_SCRIPT],
+            capture_output=True, text=True, timeout=timeout, env=env,
+            creationflags=(0x08000000 if os.name == 'nt' else 0),
+        )
+        if proc.returncode != 0:
+            error = (proc.stderr or proc.stdout or 'probe exit {}'.format(proc.returncode)).strip()[-300:]
+        else:
+            for line in (proc.stdout or '').splitlines():
+                if line.startswith('__VLLM_PROBE__'):
+                    raw = json.loads(line[len('__VLLM_PROBE__'):])
+                    break
+            if not raw:
+                error = 'vLLM 探测无输出'
+    except Exception as e:  # noqa: BLE001
+        error = str(e)[:200]
+    if error and not raw:
+        info = evaluate_vllm_compat(False, import_error=error)
+    else:
+        info = evaluate_vllm_compat(
+            raw.get('installed', False), raw.get('version', ''),
+            raw.get('torch_version', ''), bool(raw.get('cuda_available')),
+            raw.get('import_error', ''),
+        )
+    with _vllm_probe_guard:
+        _vllm_probe_cache[py] = (now, dict(info))
+    return info
+
+
+def detect_index25_vllm(cfg: dict = None) -> dict:
+    """Report whether IndexTTS vLLM mode is available (worker health or probe)."""
+    if 'index25' not in SPEC_BY_ID:
+        return evaluate_vllm_compat(False)
+    w = _worker('index25')
+    if _alive(w):
+        h = _health(w['port'])
+        if h:
+            _merge_health(w, h)
+        if isinstance(h.get('vllm'), dict) and h['vllm']:
+            return dict(h['vllm'])
+    if cfg is None:
+        try:
+            cfg = resolve_config('index25')
+        except Exception as e:  # noqa: BLE001
+            return evaluate_vllm_compat(False, import_error=str(e)[:120])
+    return probe_index25_vllm(cfg.get('python') or '')
 
 
 def all_status() -> list:

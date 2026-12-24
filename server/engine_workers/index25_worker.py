@@ -25,6 +25,16 @@ STATE = {
     'device': '',
     'qwen_emo': False,
     'use_bf16': False,
+    'inference_mode': 'default',
+    'requested_inference_mode': 'default',
+    'vllm': {
+        'installed': False, 'compatible': False, 'available': False,
+        'reason': '', 'version': '',
+    },
+    'probe': {},
+    'fallbacks': [],
+    'last_fallbacks': [],
+    'active_options': {'inference_mode': 'default', 'vllm_available': False},
     't0': time.time(),
 }
 MODEL = None
@@ -38,10 +48,102 @@ def log(*args):
     print('[index25]', *args, flush=True)
 
 
+def evaluate_vllm_compat(installed, version='', torch_version='', cuda_available=False,
+                         import_error=''):
+    """Pure vLLM install/compat verdict (shared shape with engines.py)."""
+    info = {
+        'installed': bool(installed),
+        'version': str(version or ''),
+        'compatible': False,
+        'available': False,
+        'reason': '',
+    }
+    if import_error:
+        info['reason'] = 'vLLM 导入失败：{}'.format(import_error)
+        return info
+    if not installed:
+        info['reason'] = 'vLLM 未安装'
+        return info
+    if not cuda_available:
+        info['reason'] = 'vLLM 需要可用的 CUDA 设备'
+        return info
+    try:
+        major = int(str(torch_version or '').split('.')[0])
+    except (TypeError, ValueError):
+        major = None
+    if major is not None and major < 2:
+        info['reason'] = 'vLLM 与当前 PyTorch 版本不兼容：torch {}'.format(torch_version)
+        return info
+    info['compatible'] = True
+    info['available'] = True
+    return info
+
+
+def _detect_vllm(torch_version='', cuda_available=False):
+    installed = False
+    version = ''
+    error = ''
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec('vllm')
+        if spec is not None:
+            installed = True
+            try:
+                import vllm
+                version = str(getattr(vllm, '__version__', '') or '')
+            except Exception as e:  # noqa: BLE001
+                error = str(e)[:200] or e.__class__.__name__
+    except Exception as e:  # noqa: BLE001
+        error = str(e)[:200] or e.__class__.__name__
+    return evaluate_vllm_compat(installed, version, torch_version, cuda_available, error)
+
+
+def _record_fallbacks(reasons):
+    items = [str(x).strip() for x in (reasons or []) if str(x or '').strip()]
+    if not items:
+        return
+    hist = STATE.setdefault('fallbacks', [])
+    for reason in items:
+        log('fallback:', reason)
+        if reason not in hist:
+            hist.append(reason)
+    del hist[:-20]
+
+
+def _resolve_mode(payload):
+    """Pick the per-request inference mode without ever replacing default silently."""
+    raw = payload.get('inference_mode') if isinstance(payload, dict) else None
+    if raw is None or str(raw).strip() == '':
+        requested = STATE.get('inference_mode') or STATE.get('requested_inference_mode') or 'default'
+    else:
+        requested = raw
+    requested = str(requested).strip().lower()
+    if requested not in ('default', 'vllm'):
+        requested = 'default'
+    vllm = STATE.get('vllm') if isinstance(STATE.get('vllm'), dict) else {}
+    available = bool(vllm.get('available'))
+    if requested == 'default':
+        STATE['active_options'] = {'inference_mode': 'default', 'vllm_available': available}
+        return 'default', []
+    if not available:
+        reason = 'vLLM 不可用（{}），已回退默认推理'.format(vllm.get('reason') or '未知原因')
+        STATE['active_options'] = {'inference_mode': 'default', 'vllm_available': False}
+        return 'default', [reason]
+    accel = getattr(MODEL, 'vllm_infer', None) or getattr(MODEL, 'infer_vllm', None)
+    if not callable(accel):
+        reason = 'vLLM 已安装但当前 IndexTTS-2.5 未提供 vLLM 推理入口，已回退默认推理'
+        STATE['active_options'] = {'inference_mode': 'default', 'vllm_available': True}
+        return 'default', [reason]
+    STATE['active_options'] = {'inference_mode': 'vllm', 'vllm_available': True}
+    return 'vllm', []
+
+
 def _norm_lang(text, lang):
     lang = str(lang or 'auto').lower()
-    if lang in ('zh', 'zhen', 'en', 'ja', 'yue', 'es', 'ar'):
+    if lang in ('zh', 'zhen', 'en', 'ja', 'es', 'ar'):
         return lang
+    if lang not in ('auto', ''):
+        raise RuntimeError('IndexTTS-2.5 不支持语种：{}'.format(lang))
     if KANA_RE.search(text or ''):
         return 'ja'
     if HAN_RE.search(text or ''):
@@ -62,6 +164,39 @@ def _load(args):
 
         dev_arg = (args.device or 'auto').strip()
         cuda_ok = torch.cuda.is_available() and not getattr(torch.version, 'hip', None)
+        torch_version = str(getattr(torch, '__version__', '') or '')
+        vllm_info = _detect_vllm(torch_version, bool(torch.cuda.is_available()))
+        STATE['vllm'] = vllm_info
+        STATE['probe'] = {
+            'torch': torch_version,
+            'cuda': bool(torch.cuda.is_available()),
+            'cuda_version': str(getattr(torch.version, 'cuda', '') or ''),
+            'vllm': dict(vllm_info),
+        }
+        requested_mode = str(getattr(args, 'inference_mode', 'default') or 'default').strip().lower()
+        if requested_mode not in ('default', 'vllm'):
+            requested_mode = 'default'
+        STATE['requested_inference_mode'] = requested_mode
+        log('probe:', 'torch=', torch_version, 'cuda=', bool(torch.cuda.is_available()),
+            'vllm=', vllm_info.get('available'), 'reason=', vllm_info.get('reason') or '-')
+        if requested_mode == 'vllm':
+            if vllm_info.get('available'):
+                STATE['inference_mode'] = 'vllm'
+                STATE['active_options'] = {'inference_mode': 'vllm', 'vllm_available': True}
+                log('inference mode: vllm (experimental opt-in)')
+            else:
+                reason = 'vLLM 不可用（{}），已回退默认推理'.format(
+                    vllm_info.get('reason') or '未知原因')
+                STATE['inference_mode'] = 'default'
+                STATE['active_options'] = {'inference_mode': 'default', 'vllm_available': False}
+                _record_fallbacks([reason])
+                log('inference mode vllm requested but unavailable; using default:', reason)
+        else:
+            STATE['inference_mode'] = 'default'
+            STATE['active_options'] = {
+                'inference_mode': 'default',
+                'vllm_available': bool(vllm_info.get('available')),
+            }
         if dev_arg in ('', 'auto', 'cuda'):
             device = 'cuda:0' if cuda_ok else 'cpu'
         else:
@@ -119,6 +254,11 @@ def _load(args):
         })
         log('ready in {:.1f}s'.format(time.time() - STATE['t0']))
     except Exception as e:  # noqa: BLE001
+        if not STATE.get('probe'):
+            STATE['probe'] = {
+                'torch': '', 'cuda': False, 'cuda_version': '',
+                'vllm': dict(STATE.get('vllm') or {}),
+            }
         STATE['state'] = 'error'
         STATE['error'] = str(e)[:400] or e.__class__.__name__
         traceback.print_exc()
@@ -262,7 +402,32 @@ def _infer_args(payload):
         'text': text,
         'lang': lang,
     }
+    mode, fallback_reasons = _resolve_mode(payload)
+    meta['inference_mode'] = mode
+    meta['fallbacks'] = list(fallback_reasons)
+    STATE['last_fallbacks'] = list(fallback_reasons)
+    if fallback_reasons:
+        _record_fallbacks(fallback_reasons)
     return kwargs, meta
+
+
+def _infer_call(kwargs, mode, meta, stream=False):
+    """Call default infer (unchanged) or the explicit guarded vLLM path."""
+    if mode == 'vllm':
+        fn = getattr(MODEL, 'vllm_infer', None) or getattr(MODEL, 'infer_vllm', None)
+        if callable(fn):
+            try:
+                return fn(stream_return=stream, **kwargs)
+            except Exception as e:  # noqa: BLE001
+                reason = 'vLLM 推理失败，已回退默认推理：{}'.format(
+                    str(e)[:180] or e.__class__.__name__)
+                meta.setdefault('fallbacks', []).append(reason)
+                _record_fallbacks([reason])
+                STATE['last_fallbacks'] = list(meta['fallbacks'])
+                STATE['active_options'] = {
+                    'inference_mode': 'default', 'vllm_available': True,
+                }
+    return MODEL.infer(stream_return=stream, **kwargs)
 
 
 def _synth(payload):
@@ -277,7 +442,7 @@ def _synth(payload):
         except Exception:  # noqa: BLE001
             pass
         try:
-            res = MODEL.infer(stream_return=False, **kwargs)
+            res = _infer_call(kwargs, meta.get('inference_mode', 'default'), meta, stream=False)
             # stream_return=False returns (sr, wav_data) or None; be tolerant of generators
             if res is not None and hasattr(res, '__next__'):
                 res = list(res)[0]
@@ -317,7 +482,7 @@ def _stream_chunks(kwargs, meta):
             except Exception:  # noqa: BLE001
                 pass
             try:
-                gen = MODEL.infer(stream_return=True, **kwargs)
+                gen = _infer_call(kwargs, meta.get('inference_mode', 'default'), meta, stream=True)
                 if gen is None:
                     raise RuntimeError('model returned no audio')
                 if not hasattr(gen, '__next__'):
@@ -400,6 +565,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/octet-stream')
                 self.send_header('X-Sample-Rate', str(sr))
+                fallbacks = [str(x) for x in (meta.get('fallbacks') or []) if str(x).strip()]
+                if fallbacks:
+                    self.send_header('X-Fallbacks', json.dumps(fallbacks, ensure_ascii=True))
                 self.send_header('Connection', 'close')
                 self.end_headers()
                 headers_sent = True
@@ -416,6 +584,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream')
             self.send_header('X-Sample-Rate', str(sr))
+            fallbacks = [str(x) for x in (STATE.get('last_fallbacks') or []) if str(x).strip()]
+            if fallbacks:
+                self.send_header('X-Fallbacks', json.dumps(fallbacks, ensure_ascii=True))
             self.send_header('Content-Length', str(len(pcm)))
             self.end_headers()
             self.wfile.write(pcm)
@@ -433,7 +604,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {'error': str(e)[:800] or e.__class__.__name__})
 
 
-def main():
+def _build_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, required=True)
     ap.add_argument('--src', required=True)
@@ -441,7 +612,13 @@ def main():
     ap.add_argument('--device', default='auto')
     ap.add_argument('--variant', default='')
     ap.add_argument('--qwen-emo', default='auto')
-    args = ap.parse_args()
+    ap.add_argument('--inference-mode', dest='inference_mode', default='default',
+                    choices=('default', 'vllm'))
+    return ap
+
+
+def main():
+    args = _build_parser().parse_args()
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
     server.daemon_threads = True
     threading.Thread(target=_load, args=(args,), daemon=True).start()
